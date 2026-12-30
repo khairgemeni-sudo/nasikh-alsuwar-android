@@ -486,13 +486,14 @@ class ScreenCaptureService : Service() {
         }
 
         lateinit var btnSelectAll: Button
-        val btnCopySelected = makeOverlayButton("نسخ المحدد", "#0F766E").apply {
+        val btnCopySelected = makeOverlayButton("نسخ المحسّن ✨", "#0F766E").apply {
             isEnabled = false
             alpha = 0.45f
             setOnClickListener {
                 val selected = lensView.getSelectedText()
                 if (selected.isNotBlank()) {
-                    copyText(selected, "تم نسخ النص المحدد")
+                    val polished = AiTextEnhancer.enhanceText(selected, ocrMode.numbersOnly).enhancedText
+                    copyText(polished, "تم نسخ النص المحدد المحسّن ✨")
                     removeLensOverlay(recycleScreenshot = true)
                     floatingView?.visibility = View.VISIBLE
                 }

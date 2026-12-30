@@ -177,30 +177,7 @@ class OfflineOcrEngine(private val context: Context) {
             return transformed
         }
 
-        val enhanced = Bitmap.createBitmap(
-            transformed.width,
-            transformed.height,
-            Bitmap.Config.ARGB_8888
-        )
-        val canvas = Canvas(enhanced)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-
-        // Grayscale + gentle contrast boost to keep Arabic dots crisp
-        val grayMatrix = ColorMatrix().apply { setSaturation(0f) }
-        val contrast = 1.32f
-        val translate = (-0.5f * contrast + 0.5f) * 255f
-        val contrastMatrix = ColorMatrix(
-            floatArrayOf(
-                contrast, 0f, 0f, 0f, translate,
-                0f, contrast, 0f, 0f, translate,
-                0f, 0f, contrast, 0f, translate,
-                0f, 0f, 0f, 1f, 0f
-            )
-        )
-        grayMatrix.postConcat(contrastMatrix)
-        paint.colorFilter = ColorMatrixColorFilter(grayMatrix)
-        canvas.drawBitmap(transformed, 0f, 0f, paint)
-
+        val enhanced = AiTextEnhancer.enhanceBitmapForOcr(transformed, binarize = false)
         if (transformed !== source && !transformed.isRecycled) {
             transformed.recycle()
         }

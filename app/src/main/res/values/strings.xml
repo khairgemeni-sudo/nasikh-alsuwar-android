@@ -1,7 +1,10 @@
 <resources>
-    <string name="app_name">ناسخ الصور</string>
-    <string name="app_subtitle">نسخ الكلام العربي والإنجليزي والأرقام من الشاشة والكاميرا بدون نت</string>
-    <string name="badge_offline">يعمل 100% بدون نت</string>
+    <string name="app_name">ناسخ الصور الذكي</string>
+    <string name="app_subtitle">استخراج وتحسين ونسخ الكلام العربي والإنجليزي والأرقام</string>
+    <string name="badge_offline">بلا نت • محلي</string>
+    <string name="badge_online">على نت • ذكاء اصطناعي</string>
+    <string name="tab_offline">بلا نت (محلي)</string>
+    <string name="tab_online">على نت (ذكاء اصطناعي)</string>
     <string name="mode_both">عربي + إنجليزي</string>
     <string name="mode_arabic">عربي فقط</string>
     <string name="mode_english">إنجليزي فقط</string>
@@ -11,15 +14,16 @@
     <string name="btn_camera">كاميرا مباشرة (بدون حفظ)</string>
     <string name="btn_rotate_left">تدوير يسار ↺</string>
     <string name="btn_rotate_right">تدوير يمين ↻</string>
-    <string name="switch_enhance">تحسين وضوح النص تلقائياً</string>
-    <string name="btn_extract">استخراج النص والأرقام</string>
-    <string name="btn_extracting">جاري الاستخراج...</string>
-    <string name="hint_result">سيظهر الكلام والأرقام المستخرجة هنا... يمكنك تعديله قبل النسخ</string>
-    <string name="btn_copy_all">نسخ الكل</string>
-    <string name="btn_copy_numbers">نسخ الأرقام فقط</string>
+    <string name="switch_enhance">تحسين الصورة والنص بالذكاء المدمج</string>
+    <string name="btn_extract">استخراج وتحسين النص</string>
+    <string name="btn_extracting">جاري الفحص والتحسين...</string>
+    <string name="hint_result">سيظهر النص المحسّن والجاهز للنسخ هنا... يمكنك تعديله بحرية</string>
+    <string name="btn_copy_enhanced">نسخ النص المحسّن</string>
+    <string name="btn_ai_polish">تحسين إضافي ✨</string>
+    <string name="btn_copy_numbers">نسخ الأرقام</string>
     <string name="btn_convert_digits">تحويل (١٢٣ ⇄ 123)</string>
     <string name="btn_share">مشاركة</string>
     <string name="btn_clear">مسح</string>
-    <string name="label_detected_numbers">الأرقام المكتشفة (اضغط لنسخ أي رقم):</string>
-    <string name="placeholder_image">اختر صورة من المعرض أو التقط بالكاميرا المباشرة (لا يتم حفظ أي صور)</string>
+    <string name="label_detected_numbers">الأرقام والبيانات المكتشفة (اضغط لنسخ أي عنصر):</string>
+    <string name="placeholder_image">اختر صورة من المعرض أو التقط بالكاميرا المباشرة (لا تُحفظ الصور)</string>
 </resources>

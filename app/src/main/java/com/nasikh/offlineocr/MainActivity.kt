@@ -20,17 +20,20 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.text.Editable
+import android.text.InputType
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
 import android.widget.Button
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
@@ -42,9 +45,16 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
     private lateinit var ocrEngine: OfflineOcrEngine
+    private lateinit var onlineAiEngine: OnlineAiEngine
 
     private var selectedBitmap: Bitmap? = null
     private var lastOcrResult: OcrResult? = null
+    private var rawExtractedText: String = ""
+    private var enhancedExtractedText: String = ""
+    private var showingEnhancedView: Boolean = true
+    private var isUpdatingTextProgrammatically: Boolean = false
+
+    private var isOnlineSection: Boolean = false
     private var currentMode: OcrMode = OcrMode.BOTH
     private var isProcessing: Boolean = false
 
@@ -108,15 +118,28 @@ class MainActivity : AppCompatActivity() {
         setContentView(binding.root)
 
         ocrEngine = OfflineOcrEngine(applicationContext)
+        onlineAiEngine = OnlineAiEngine(applicationContext)
 
         lifecycleScope.launch {
             runCatching { ocrEngine.ensureModelsReady() }
         }
 
         setupListeners()
+        applySectionUI()
     }
 
     private fun setupListeners() {
+        // Two-section switcher: Offline vs Online AI
+        binding.sectionToggleGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            isOnlineSection = (checkedId == R.id.btnSectionOnline)
+            applySectionUI()
+        }
+
+        binding.btnApiKeySettings.setOnClickListener {
+            showApiKeyDialog()
+        }
+
         binding.modeChipGroup.setOnCheckedStateChangeListener { _, checkedIds ->
             currentMode = when (checkedIds.firstOrNull()) {
                 R.id.chipArabic -> OcrMode.ARABIC
@@ -124,6 +147,11 @@ class MainActivity : AppCompatActivity() {
                 R.id.chipNumbers -> OcrMode.NUMBERS
                 else -> OcrMode.BOTH
             }
+        }
+
+        binding.resultViewChipGroup.setOnCheckedStateChangeListener { _, checkedIds ->
+            showingEnhancedView = (checkedIds.firstOrNull() != R.id.chipViewRaw)
+            setEditorText(if (showingEnhancedView) enhancedExtractedText else rawExtractedText)
         }
 
         binding.btnScreenCapture.setOnClickListener {
@@ -143,16 +171,19 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.lensImageView.onSelectionChanged = { selectedBlocks ->
-            val ocr = lastOcrResult
             if (selectedBlocks.isNotEmpty()) {
-                val selectedText = selectedBlocks.joinToString("\n") { it.text }
-                binding.resultEditText.setText(selectedText)
-                binding.btnCopyAll.text = "نسخ المحدد (${selectedBlocks.size})"
+                val selectedRaw = selectedBlocks.joinToString("\n") { it.text }
+                val selectedEnhanced = AiTextEnhancer.enhanceText(
+                    selectedRaw,
+                    numbersOnly = currentMode.numbersOnly
+                ).enhancedText
+                setEditorText(if (showingEnhancedView) selectedEnhanced else selectedRaw)
+                binding.btnCopyAll.text = "نسخ المحدد المحسّن (${selectedBlocks.size})"
                 binding.btnLensSelectAll.text =
                     if (binding.lensImageView.isAllSelected()) "إلغاء التحديد" else "تحديد الكل"
             } else {
-                binding.resultEditText.setText(ocr?.text.orEmpty())
-                binding.btnCopyAll.text = getString(R.string.btn_copy_all)
+                setEditorText(if (showingEnhancedView) enhancedExtractedText else rawExtractedText)
+                binding.btnCopyAll.text = getString(R.string.btn_copy_enhanced)
                 binding.btnLensSelectAll.text = "تحديد الكل"
             }
         }
@@ -199,6 +230,14 @@ class MainActivity : AppCompatActivity() {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: Editable?) {
+                if (!isUpdatingTextProgrammatically) {
+                    val current = s?.toString().orEmpty()
+                    if (showingEnhancedView) {
+                        enhancedExtractedText = current
+                    } else {
+                        rawExtractedText = current
+                    }
+                }
                 refreshOutputControls(lastOcrResult?.confidence)
             }
         })
@@ -206,12 +245,21 @@ class MainActivity : AppCompatActivity() {
         binding.btnCopyAll.setOnClickListener {
             val text = binding.resultEditText.text?.toString().orEmpty()
             if (text.isNotBlank()) {
-                copyToClipboard(text, "تم نسخ النص بنجاح")
+                val toCopy = if (showingEnhancedView) {
+                    text
+                } else {
+                    AiTextEnhancer.enhanceText(text, currentMode.numbersOnly).enhancedText
+                }
+                copyToClipboard(toCopy, "تم نسخ النص المحسّن بنجاح")
             }
         }
 
+        binding.btnAiPolish.setOnClickListener {
+            runExtraAiPolish()
+        }
+
         binding.btnCopyNumbers.setOnClickListener {
-            val numbers = OfflineOcrEngine.extractNumbers(
+            val numbers = AiTextEnhancer.extractNumbers(
                 binding.resultEditText.text?.toString().orEmpty()
             )
             if (numbers.isNotEmpty()) {
@@ -223,7 +271,8 @@ class MainActivity : AppCompatActivity() {
             val current = binding.resultEditText.text?.toString().orEmpty()
             if (current.isBlank()) return@setOnClickListener
             val (converted, wasArabic) = OfflineOcrEngine.toggleDigits(current)
-            binding.resultEditText.setText(converted)
+            setEditorText(converted)
+            if (showingEnhancedView) enhancedExtractedText = converted else rawExtractedText = converted
             showToast(
                 if (wasArabic) "تم تحويل الأرقام إلى إنجليزية (0-9)"
                 else "تم تحويل الأرقام إلى عربية (٠-٩)"
@@ -237,15 +286,136 @@ class MainActivity : AppCompatActivity() {
                     type = "text/plain"
                     putExtra(Intent.EXTRA_TEXT, text)
                 }
-                startActivity(Intent.createChooser(intent, "مشاركة النص المستخرج"))
+                startActivity(Intent.createChooser(intent, "مشاركة النص المحسّن"))
             }
         }
 
         binding.btnClear.setOnClickListener {
             binding.lensImageView.clearSelection()
-            binding.resultEditText.setText("")
+            rawExtractedText = ""
+            enhancedExtractedText = ""
+            setEditorText("")
             binding.statsText.visibility = View.GONE
             refreshOutputControls(null)
+        }
+    }
+
+    private fun applySectionUI() {
+        if (isOnlineSection) {
+            binding.headerModeBadge.text = getString(R.string.badge_online)
+            binding.sectionBannerCard.setCardBackgroundColor(
+                ContextCompat.getColor(this, R.color.online_soft)
+            )
+            binding.sectionBannerTitle.setTextColor(
+                ContextCompat.getColor(this, R.color.online_accent)
+            )
+            binding.sectionBannerTitle.text = "قسم على نت — ذكاء اصطناعي سحابي ✨"
+            binding.sectionBannerDesc.text = if (onlineAiEngine.hasApiKey()) {
+                "جاهز! يستخرج النصوص والخط اليدوي والجداول ويصحّحها بدقة فائقة عبر الذكاء الاصطناعي."
+            } else {
+                "أضف مفتاح Gemini API المجاني لتفعيل القراءة والتدقيق الفائق بالذكاء الاصطناعي."
+            }
+            binding.btnApiKeySettings.visibility = View.VISIBLE
+            binding.btnExtract.text = "استخراج وتحسين بالذكاء الاصطناعي ✨"
+            binding.btnAiPolish.text = "تدقيق AI أونلاين ✨"
+        } else {
+            binding.headerModeBadge.text = getString(R.string.badge_offline)
+            binding.sectionBannerCard.setCardBackgroundColor(
+                ContextCompat.getColor(this, R.color.primary_soft)
+            )
+            binding.sectionBannerTitle.setTextColor(
+                ContextCompat.getColor(this, R.color.primary_dark)
+            )
+            binding.sectionBannerTitle.text = "قسم بلا نت — يعمل 100% محلياً"
+            binding.sectionBannerDesc.text =
+                "يستخدم محرك القراءة المحلي + نموذج تحسين الصور والنصوص المدمج داخل جهازك بدون أي اتصال."
+            binding.btnApiKeySettings.visibility = View.GONE
+            binding.btnExtract.text = getString(R.string.btn_extract)
+            binding.btnAiPolish.text = getString(R.string.btn_ai_polish)
+        }
+    }
+
+    private fun showApiKeyDialog() {
+        val input = EditText(this).apply {
+            hint = "الصق مفتاح Gemini API هنا (AIza...)"
+            setText(onlineAiEngine.getApiKey())
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+        }
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+            addView(TextView(this@MainActivity).apply {
+                text = "يُحفظ المفتاح على جهازك فقط. يمكنك الحصول على مفتاح مجاني من aistudio.google.com لتشغيل قسم «على نت»."
+                textSize = 13f
+                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
+                setPadding(0, 0, 0, dp(10))
+            })
+            addView(input)
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("إعداد مفتاح الذكاء الاصطناعي (Gemini)")
+            .setView(container)
+            .setPositiveButton("حفظ المفتاح") { _, _ ->
+                val key = input.text?.toString().orEmpty().trim()
+                onlineAiEngine.saveApiKey(key)
+                applySectionUI()
+                showToast(
+                    if (key.isNotEmpty()) "تم حفظ المفتاح — قسم «على نت» جاهز"
+                    else "تم مسح المفتاح"
+                )
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
+
+    private fun setEditorText(text: String) {
+        isUpdatingTextProgrammatically = true
+        binding.resultEditText.setText(text)
+        isUpdatingTextProgrammatically = false
+        refreshOutputControls(lastOcrResult?.confidence)
+    }
+
+    private fun runExtraAiPolish() {
+        val currentText = binding.resultEditText.text?.toString().orEmpty().trim()
+        if (currentText.isEmpty() || isProcessing) return
+
+        if (isOnlineSection) {
+            if (!onlineAiEngine.hasApiKey()) {
+                showApiKeyDialog()
+                return
+            }
+            isProcessing = true
+            binding.progressBar.visibility = View.VISIBLE
+            binding.btnAiPolish.isEnabled = false
+            lifecycleScope.launch {
+                try {
+                    val polished = onlineAiEngine.enhanceTextWithAi(currentText, currentMode)
+                    if (polished.isNotBlank()) {
+                        enhancedExtractedText = polished
+                        showingEnhancedView = true
+                        binding.chipViewEnhanced.isChecked = true
+                        setEditorText(polished)
+                        showToast("تم تحسين وتدقيق النص بالذكاء الاصطناعي ✨")
+                    }
+                } catch (e: Exception) {
+                    showToast(e.localizedMessage ?: "تعذّر التحسين عبر الإنترنت")
+                } finally {
+                    isProcessing = false
+                    binding.progressBar.visibility = View.GONE
+                    binding.btnAiPolish.isEnabled = true
+                }
+            }
+        } else {
+            val res = AiTextEnhancer.enhanceText(currentText, currentMode.numbersOnly)
+            enhancedExtractedText = res.enhancedText
+            showingEnhancedView = true
+            binding.chipViewEnhanced.isChecked = true
+            setEditorText(res.enhancedText)
+            showToast("تم تنظيف وتحسين النص محلياً ✨")
         }
     }
 
@@ -279,7 +449,7 @@ class MainActivity : AppCompatActivity() {
         )
 
         val topHint = TextView(this).apply {
-            text = "اضغط أو اسحب على أي نص مظلّل لتحديده ونسخه"
+            text = "اضغط أو اسحب على أي نص مظلّل لتحديده ونسخه محسّناً"
             setTextColor(Color.WHITE)
             textSize = 14f
             background = GradientDrawable().apply {
@@ -308,14 +478,16 @@ class MainActivity : AppCompatActivity() {
         }
 
         lateinit var btnSelAll: Button
-        val btnCopy = makeDialogButton("نسخ المحدد", "#0F766E").apply {
+        val btnCopy = makeDialogButton("نسخ المحدد المحسّن", "#0F766E").apply {
             isEnabled = false
             alpha = 0.45f
             setOnClickListener {
-                val txt = fullLens.getSelectedText()
-                if (txt.isNotBlank()) {
-                    copyToClipboard(txt, "تم نسخ النص المحدد")
-                    binding.resultEditText.setText(txt)
+                val rawSel = fullLens.getSelectedText()
+                if (rawSel.isNotBlank()) {
+                    val polished = AiTextEnhancer.enhanceText(rawSel, currentMode.numbersOnly).enhancedText
+                    copyToClipboard(polished, "تم نسخ النص المحدد المحسّن")
+                    enhancedExtractedText = polished
+                    setEditorText(polished)
                     dialog.dismiss()
                 }
             }
@@ -468,48 +640,80 @@ class MainActivity : AppCompatActivity() {
         val bitmap = selectedBitmap ?: return
         if (isProcessing) return
 
+        if (isOnlineSection && !onlineAiEngine.hasApiKey()) {
+            showApiKeyDialog()
+            return
+        }
+
         isProcessing = true
         binding.btnExtract.isEnabled = false
-        binding.btnExtract.text = "جاري فحص الصورة وتحديد النصوص..."
+        binding.btnExtract.text = if (isOnlineSection) {
+            "جاري الاستخراج والتحسين بالذكاء الاصطناعي..."
+        } else {
+            "جاري فحص الصورة وتحسين النص محلياً..."
+        }
         binding.progressBar.visibility = View.VISIBLE
 
         lifecycleScope.launch {
             try {
-                val result = ocrEngine.recognize(
+                // Always run fast local block scan so Lens tap-to-select highlights appear on the photo
+                val localResult = ocrEngine.recognize(
                     source = bitmap,
                     rotationDegrees = 0f,
                     enhance = binding.switchEnhance.isChecked,
                     mode = currentMode
                 )
 
-                lastOcrResult = result
+                lastOcrResult = localResult
                 binding.lensImageView.setImageAndBlocks(
                     bitmap = bitmap,
-                    detectedBlocks = result.blocks,
-                    imageWidth = result.imageWidth,
-                    imageHeight = result.imageHeight,
+                    detectedBlocks = localResult.blocks,
+                    imageWidth = localResult.imageWidth,
+                    imageHeight = localResult.imageHeight,
                     fillView = false
                 )
 
-                binding.resultEditText.setText(result.text)
-                binding.btnCopyAll.text = getString(R.string.btn_copy_all)
-                refreshOutputControls(result.confidence)
-
-                if (result.blocks.isNotEmpty()) {
+                if (localResult.blocks.isNotEmpty()) {
                     binding.lensControlsBar.visibility = View.VISIBLE
                     binding.lensHintText.text =
-                        "تم تمييز ${result.blocks.size} نص — اضغط على أي نص لتحديده"
-                    showToast("تم تمييز ${result.blocks.size} نص في الصورة — اضغط على أي نص لتحديده")
+                        "تم تمييز ${localResult.blocks.size} نص — اضغط على أي نص لتحديده"
                 } else {
                     binding.lensControlsBar.visibility = View.GONE
-                    showToast("لم يتم العثور على نص واضح في الصورة")
+                }
+
+                rawExtractedText = localResult.text
+
+                if (isOnlineSection) {
+                    val aiText = onlineAiEngine.extractAndEnhanceFromBitmap(bitmap, currentMode)
+                    enhancedExtractedText = aiText.ifBlank {
+                        AiTextEnhancer.enhanceText(localResult.text, currentMode.numbersOnly).enhancedText
+                    }
+                    showingEnhancedView = true
+                    binding.chipViewEnhanced.isChecked = true
+                    setEditorText(enhancedExtractedText)
+                    showToast("تم استخراج النص وتحسينه بالذكاء الاصطناعي ✨")
+                } else {
+                    val localEnhanced = AiTextEnhancer.enhanceText(
+                        localResult.text,
+                        numbersOnly = currentMode.numbersOnly
+                    )
+                    enhancedExtractedText = localEnhanced.enhancedText
+                    showingEnhancedView = true
+                    binding.chipViewEnhanced.isChecked = true
+                    setEditorText(enhancedExtractedText)
+
+                    if (enhancedExtractedText.isNotBlank()) {
+                        showToast("تم استخراج النص وتحسينه محلياً بدون نت ✨")
+                    } else {
+                        showToast("لم يتم العثور على نص واضح في الصورة")
+                    }
                 }
             } catch (e: Exception) {
-                showToast("تعذّر استخراج النص: ${e.localizedMessage ?: "خطأ غير متوقع"}")
+                showToast(e.localizedMessage ?: "تعذّر استخراج النص")
             } finally {
                 isProcessing = false
                 binding.btnExtract.isEnabled = selectedBitmap != null
-                binding.btnExtract.text = getString(R.string.btn_extract)
+                applySectionUI()
                 binding.progressBar.visibility = View.GONE
             }
         }
@@ -519,32 +723,36 @@ class MainActivity : AppCompatActivity() {
         val text = binding.resultEditText.text?.toString().orEmpty()
         val trimmed = text.trim()
         val hasText = trimmed.isNotEmpty()
-        val numbers = OfflineOcrEngine.extractNumbers(text)
+        val analyzed = AiTextEnhancer.enhanceText(text)
+        val numbers = analyzed.numbers
+        val allEntities = (numbers + analyzed.emails + analyzed.urls).distinct()
 
         binding.btnCopyAll.isEnabled = hasText
+        binding.btnAiPolish.isEnabled = hasText && !isProcessing
         binding.btnShare.isEnabled = hasText
         binding.btnClear.isEnabled = hasText
         binding.btnCopyNumbers.isEnabled = numbers.isNotEmpty()
         binding.btnConvertDigits.isEnabled = numbers.isNotEmpty()
 
-        if (hasText && confidence != null) {
+        if (hasText) {
             val words = trimmed.split(Regex("\\s+")).filter { it.isNotEmpty() }.size
-            binding.statsText.text = "$words كلمة • ${numbers.size} رقم • الدقة $confidence%"
+            val confPart = if (!isOnlineSection && confidence != null) " • الدقة $confidence%" else " • محسّن ✨"
+            binding.statsText.text = "$words كلمة • ${numbers.size} رقم$confPart"
             binding.statsText.visibility = View.VISIBLE
-        } else if (!hasText) {
+        } else {
             binding.statsText.visibility = View.GONE
         }
 
         binding.numbersChipGroup.removeAllViews()
-        if (numbers.isNotEmpty()) {
+        if (allEntities.isNotEmpty()) {
             binding.numbersSection.visibility = View.VISIBLE
-            for (num in numbers) {
+            for (entity in allEntities) {
                 val chip = Chip(this).apply {
-                    this.text = num
+                    this.text = entity
                     isClickable = true
                     layoutDirection = View.LAYOUT_DIRECTION_LTR
                     setOnClickListener {
-                        copyToClipboard(num, "تم نسخ الرقم: $num")
+                        copyToClipboard(entity, "تم النسخ: $entity")
                     }
                 }
                 binding.numbersChipGroup.addView(chip)
@@ -556,7 +764,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun copyToClipboard(text: String, toastMessage: String) {
         val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        clipboard.setPrimaryClip(ClipData.newPlainText("ExtractedText", text))
+        clipboard.setPrimaryClip(ClipData.newPlainText("EnhancedExtractedText", text))
         showToast(toastMessage)
     }
 
