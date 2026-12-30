@@ -433,7 +433,7 @@ class ScreenCaptureService : Service() {
         // Top instruction pill
         val topBanner = TextView(this).apply {
             text = if (ocrResult.blocks.isNotEmpty()) {
-                "تم تمييز ${ocrResult.blocks.size} نص — اضغط أو اسحب على أي نص لتحديده"
+                "تمييز ${ocrResult.blocks.size} نص (${ocrResult.aiVisionLabel}) — اضغط لتحديد النص"
             } else {
                 "لم يتم العثور على نصوص واضحة على الشاشة"
             }

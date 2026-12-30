@@ -685,25 +685,25 @@ class MainActivity : AppCompatActivity() {
 
                 if (isOnlineSection) {
                     val aiText = onlineAiEngine.extractAndEnhanceFromBitmap(bitmap, currentMode)
-                    enhancedExtractedText = aiText.ifBlank {
-                        AiTextEnhancer.enhanceText(localResult.text, currentMode.numbersOnly).enhancedText
-                    }
+                    enhancedExtractedText = aiText.ifBlank { localResult.enhancedText }
                     showingEnhancedView = true
                     binding.chipViewEnhanced.isChecked = true
                     setEditorText(enhancedExtractedText)
                     showToast("تم استخراج النص وتحسينه بالذكاء الاصطناعي ✨")
                 } else {
-                    val localEnhanced = AiTextEnhancer.enhanceText(
-                        localResult.text,
-                        numbersOnly = currentMode.numbersOnly
-                    )
-                    enhancedExtractedText = localEnhanced.enhancedText
+                    enhancedExtractedText = localResult.enhancedText
                     showingEnhancedView = true
                     binding.chipViewEnhanced.isChecked = true
                     setEditorText(enhancedExtractedText)
 
+                    val noiseInfo = if (localResult.removedNoiseCount > 0) {
+                        " • تصفية ${localResult.removedNoiseCount} ضوضاء"
+                    } else ""
+                    binding.sectionBannerDesc.text =
+                        "نموذج الذكاء المحلي (Nasikh-AI v1): ${localResult.aiVisionLabel}$noiseInfo"
+
                     if (enhancedExtractedText.isNotBlank()) {
-                        showToast("تم استخراج النص وتحسينه محلياً بدون نت ✨")
+                        showToast("النموذج المحلي: ${localResult.aiVisionLabel} ✨")
                     } else {
                         showToast("لم يتم العثور على نص واضح في الصورة")
                     }

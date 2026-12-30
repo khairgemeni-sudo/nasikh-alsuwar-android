@@ -2,11 +2,7 @@ package com.nasikh.offlineocr
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.ColorMatrix
-import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
-import android.graphics.Paint
 import android.graphics.Rect
 import com.googlecode.tesseract.android.TessBaseAPI
 import kotlinx.coroutines.Dispatchers
@@ -30,10 +26,13 @@ data class OcrTextBlock(
 
 data class OcrResult(
     val text: String,
+    val enhancedText: String,
     val confidence: Int,
     val imageWidth: Int,
     val imageHeight: Int,
-    val blocks: List<OcrTextBlock>
+    val blocks: List<OcrTextBlock>,
+    val aiVisionLabel: String = "",
+    val removedNoiseCount: Int = 0
 )
 
 class OfflineOcrEngine(private val context: Context) {
@@ -41,6 +40,7 @@ class OfflineOcrEngine(private val context: Context) {
     private val dataPath: File = File(context.filesDir, "tesseract")
     private val tessDataDir: File = File(dataPath, "tessdata")
     private val modelFiles = listOf("ara.traineddata", "eng.traineddata")
+    private val neuralAi: OfflineNeuralAiModel by lazy { OfflineNeuralAiModel(context) }
 
     suspend fun ensureModelsReady() = withContext(Dispatchers.IO) {
         if (!tessDataDir.exists()) {
@@ -56,6 +56,8 @@ class OfflineOcrEngine(private val context: Context) {
                 }
             }
         }
+        // Warm up the trained on-device neural network weights
+        neuralAi.modelName
     }
 
     suspend fun recognize(
@@ -67,7 +69,7 @@ class OfflineOcrEngine(private val context: Context) {
         ensureModelsReady()
 
         val rotatedDims = getRotatedDimensions(source.width, source.height, rotationDegrees)
-        val processed = preprocessBitmap(source, rotationDegrees, enhance)
+        val (processed, visionLabel) = preprocessBitmapWithNeuralAi(source, rotationDegrees, enhance)
         val scaleBackX = rotatedDims.first.toFloat() / processed.width.toFloat()
         val scaleBackY = rotatedDims.second.toFloat() / processed.height.toFloat()
 
@@ -88,10 +90,10 @@ class OfflineOcrEngine(private val context: Context) {
             }
 
             tess.setImage(processed)
-            val fullText = (tess.utF8Text ?: "").trim()
+            val rawFullText = (tess.utF8Text ?: "").trim()
             val meanConf = tess.meanConfidence()
 
-            val blocks = mutableListOf<OcrTextBlock>()
+            val rawBlocks = mutableListOf<OcrTextBlock>()
             val iterator = tess.resultIterator
             if (iterator != null) {
                 try {
@@ -104,8 +106,7 @@ class OfflineOcrEngine(private val context: Context) {
                         val lineConf = iterator.confidence(level)
 
                         if (lineText.isNotEmpty() && rawRect != null &&
-                            rawRect.width() >= 6 && rawRect.height() >= 6 &&
-                            (lineConf >= 20f || lineText.any { it.isLetterOrDigit() })
+                            rawRect.width() >= 6 && rawRect.height() >= 6
                         ) {
                             val mappedRect = Rect(
                                 (rawRect.left * scaleBackX).toInt().coerceIn(0, rotatedDims.first),
@@ -114,7 +115,7 @@ class OfflineOcrEngine(private val context: Context) {
                                 (rawRect.bottom * scaleBackY).toInt().coerceIn(0, rotatedDims.second)
                             )
                             if (mappedRect.width() > 4 && mappedRect.height() > 4) {
-                                blocks.add(
+                                rawBlocks.add(
                                     OcrTextBlock(
                                         id = nextId++,
                                         text = lineText,
@@ -130,12 +131,26 @@ class OfflineOcrEngine(private val context: Context) {
                 }
             }
 
+            // Run On-Device Neural Text Quality Filter & Language-Model Refiner
+            val neuralReport = neuralAi.filterAndRefineBlocks(rawBlocks, mode)
+            val finalBlocks = if (neuralReport.validBlocks.isNotEmpty()) {
+                neuralReport.validBlocks
+            } else {
+                rawBlocks
+            }
+            val finalEnhanced = neuralReport.enhancedText.ifBlank {
+                AiTextEnhancer.enhanceText(rawFullText, mode.numbersOnly).enhancedText
+            }
+
             OcrResult(
-                text = fullText,
+                text = rawFullText,
+                enhancedText = finalEnhanced,
                 confidence = meanConf,
                 imageWidth = rotatedDims.first,
                 imageHeight = rotatedDims.second,
-                blocks = blocks
+                blocks = finalBlocks,
+                aiVisionLabel = visionLabel,
+                removedNoiseCount = neuralReport.removedNoiseCount
             )
         } finally {
             tess.recycle()
@@ -150,11 +165,11 @@ class OfflineOcrEngine(private val context: Context) {
         return if (deg == 90 || deg == 270) Pair(height, width) else Pair(width, height)
     }
 
-    private fun preprocessBitmap(
+    private fun preprocessBitmapWithNeuralAi(
         source: Bitmap,
         rotationDegrees: Float,
         enhance: Boolean
-    ): Bitmap {
+    ): Pair<Bitmap, String> {
         val matrix = Matrix()
         val maxDim = maxOf(source.width, source.height)
         val scale = when {
@@ -174,14 +189,15 @@ class OfflineOcrEngine(private val context: Context) {
         )
 
         if (!enhance) {
-            return transformed
+            return Pair(transformed, "بدون معالجة")
         }
 
-        val enhanced = AiTextEnhancer.enhanceBitmapForOcr(transformed, binarize = false)
+        val prediction = neuralAi.predictVisionStrategy(transformed)
+        val enhanced = neuralAi.enhanceBitmapWithStrategy(transformed, prediction.strategy)
         if (transformed !== source && !transformed.isRecycled) {
             transformed.recycle()
         }
-        return enhanced
+        return Pair(enhanced, prediction.strategy.arabicLabel)
     }
 
     companion object {
