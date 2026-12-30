@@ -1,6 +1,7 @@
 package com.nasikh.offlineocr
 
 import android.Manifest
+import android.app.Dialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -8,7 +9,11 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Color
 import android.graphics.ImageDecoder
+import android.graphics.Matrix
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
@@ -16,7 +21,14 @@ import android.os.Bundle
 import android.provider.Settings
 import android.text.Editable
 import android.text.TextWatcher
+import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
+import android.view.Window
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -32,7 +44,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var ocrEngine: OfflineOcrEngine
 
     private var selectedBitmap: Bitmap? = null
-    private var rotationDegrees: Float = 0f
+    private var lastOcrResult: OcrResult? = null
     private var currentMode: OcrMode = OcrMode.BOTH
     private var isProcessing: Boolean = false
 
@@ -46,9 +58,7 @@ class MainActivity : AppCompatActivity() {
             if (result.resultCode == RESULT_OK) {
                 val bmp = InMemoryImageStore.consume()
                 if (bmp != null) {
-                    setSelectedBitmap(bmp)
-                    // Auto-extract immediately so the user gets text without saving any photo
-                    runExtraction()
+                    setSelectedBitmap(bmp, autoScan = true)
                 }
             }
         }
@@ -67,13 +77,12 @@ class MainActivity : AppCompatActivity() {
             if (Settings.canDrawOverlays(this)) {
                 requestScreenCaptureConsent()
             } else {
-                showToast("يرجى تفعيل صلاحية الظهور فوق التطبيقات لاستخدام الزر العائم")
+                showToast("يرجى تفعيل صلاحية الظهور فوق التطبيقات لاستخدام عدسة الشاشة")
             }
         }
 
     private val notificationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) {
-            // Continue regardless of notification toggle; MediaProjection consent is next
             checkOverlayAndStartScreenCapture()
         }
 
@@ -86,7 +95,7 @@ class MainActivity : AppCompatActivity() {
                     putExtra(ScreenCaptureService.EXTRA_OCR_MODE, currentMode.name)
                 }
                 ContextCompat.startForegroundService(this, serviceIntent)
-                showToast("تم تفعيل الزر العائم — انتقل لأي شاشة أو صورة واضغط «نسخ الشاشة»")
+                showToast("تم تفعيل عدسة الشاشة — افتح أي صورة أو تطبيق واضغط «عدسة الشاشة»")
                 moveTaskToBack(true)
             } else {
                 showToast("تم إلغاء إذن التقاط الشاشة")
@@ -100,7 +109,6 @@ class MainActivity : AppCompatActivity() {
 
         ocrEngine = OfflineOcrEngine(applicationContext)
 
-        // Pre-copy bundled Arabic & English models on startup in background
         lifecycleScope.launch {
             runCatching { ocrEngine.ensureModelsReady() }
         }
@@ -128,6 +136,39 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        binding.lensImageView.onEmptyTap = {
+            if (selectedBitmap != null && !isProcessing) {
+                runExtraction()
+            }
+        }
+
+        binding.lensImageView.onSelectionChanged = { selectedBlocks ->
+            val ocr = lastOcrResult
+            if (selectedBlocks.isNotEmpty()) {
+                val selectedText = selectedBlocks.joinToString("\n") { it.text }
+                binding.resultEditText.setText(selectedText)
+                binding.btnCopyAll.text = "نسخ المحدد (${selectedBlocks.size})"
+                binding.btnLensSelectAll.text =
+                    if (binding.lensImageView.isAllSelected()) "إلغاء التحديد" else "تحديد الكل"
+            } else {
+                binding.resultEditText.setText(ocr?.text.orEmpty())
+                binding.btnCopyAll.text = getString(R.string.btn_copy_all)
+                binding.btnLensSelectAll.text = "تحديد الكل"
+            }
+        }
+
+        binding.btnLensSelectAll.setOnClickListener {
+            if (binding.lensImageView.isAllSelected()) {
+                binding.lensImageView.clearSelection()
+            } else {
+                binding.lensImageView.selectAll()
+            }
+        }
+
+        binding.btnLensExpand.setOnClickListener {
+            openFullscreenLensDialog()
+        }
+
         binding.btnGallery.setOnClickListener {
             pickImageLauncher.launch("image/*")
         }
@@ -143,13 +184,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnRotateLeft.setOnClickListener {
-            rotationDegrees = (rotationDegrees - 90f + 360f) % 360f
-            binding.previewImage.rotation = rotationDegrees
+            rotateCurrentBitmap(-90f)
         }
 
         binding.btnRotateRight.setOnClickListener {
-            rotationDegrees = (rotationDegrees + 90f) % 360f
-            binding.previewImage.rotation = rotationDegrees
+            rotateCurrentBitmap(90f)
         }
 
         binding.btnExtract.setOnClickListener {
@@ -160,14 +199,14 @@ class MainActivity : AppCompatActivity() {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: Editable?) {
-                refreshOutputControls(null)
+                refreshOutputControls(lastOcrResult?.confidence)
             }
         })
 
         binding.btnCopyAll.setOnClickListener {
             val text = binding.resultEditText.text?.toString().orEmpty()
             if (text.isNotBlank()) {
-                copyToClipboard(text, "تم نسخ النص بالكامل")
+                copyToClipboard(text, "تم نسخ النص بنجاح")
             }
         }
 
@@ -203,10 +242,148 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnClear.setOnClickListener {
+            binding.lensImageView.clearSelection()
             binding.resultEditText.setText("")
             binding.statsText.visibility = View.GONE
             refreshOutputControls(null)
         }
+    }
+
+    private fun openFullscreenLensDialog() {
+        val bmp = selectedBitmap ?: return
+        val ocr = lastOcrResult ?: return
+        if (ocr.blocks.isEmpty()) return
+
+        val dialog = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dialog.window?.setBackgroundDrawable(ColorDrawable(Color.BLACK))
+
+        val root = FrameLayout(this).apply {
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+
+        val fullLens = LensOverlayView(this)
+        fullLens.setImageAndBlocks(
+            bitmap = bmp,
+            detectedBlocks = ocr.blocks,
+            imageWidth = ocr.imageWidth,
+            imageHeight = ocr.imageHeight,
+            fillView = false
+        )
+        root.addView(
+            fullLens,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        val topHint = TextView(this).apply {
+            text = "اضغط أو اسحب على أي نص مظلّل لتحديده ونسخه"
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            background = GradientDrawable().apply {
+                setColor(Color.argb(215, 15, 35, 30))
+                cornerRadius = dp(18).toFloat()
+            }
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+        }
+        root.addView(
+            topHint,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            ).apply { topMargin = dp(24) }
+        )
+
+        val bottomBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                setColor(Color.argb(235, 19, 34, 31))
+                cornerRadius = dp(18).toFloat()
+            }
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+        }
+
+        lateinit var btnSelAll: Button
+        val btnCopy = makeDialogButton("نسخ المحدد", "#0F766E").apply {
+            isEnabled = false
+            alpha = 0.45f
+            setOnClickListener {
+                val txt = fullLens.getSelectedText()
+                if (txt.isNotBlank()) {
+                    copyToClipboard(txt, "تم نسخ النص المحدد")
+                    binding.resultEditText.setText(txt)
+                    dialog.dismiss()
+                }
+            }
+        }
+
+        btnSelAll = makeDialogButton("تحديد الكل", "#115E59").apply {
+            setOnClickListener {
+                if (fullLens.isAllSelected()) fullLens.clearSelection() else fullLens.selectAll()
+            }
+        }
+
+        val btnClose = makeDialogButton("إغلاق", "#526661").apply {
+            setOnClickListener { dialog.dismiss() }
+        }
+
+        fullLens.onSelectionChanged = { selected ->
+            val hasSel = selected.isNotEmpty()
+            btnCopy.isEnabled = hasSel
+            btnCopy.alpha = if (hasSel) 1f else 0.45f
+            btnSelAll.text = if (fullLens.isAllSelected()) "إلغاء التحديد" else "تحديد الكل"
+        }
+
+        bottomBar.addView(btnCopy)
+        bottomBar.addView(btnSelAll)
+        bottomBar.addView(btnClose)
+
+        root.addView(
+            bottomBar,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            ).apply { bottomMargin = dp(24) }
+        )
+
+        dialog.setContentView(root)
+        dialog.show()
+    }
+
+    private fun makeDialogButton(label: String, hexColor: String): Button {
+        return Button(this).apply {
+            text = label
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            isAllCaps = false
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor(hexColor))
+                cornerRadius = dp(10).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                dp(42)
+            ).apply {
+                marginStart = dp(4)
+                marginEnd = dp(4)
+            }
+            setPadding(dp(12), dp(4), dp(12), dp(4))
+        }
+    }
+
+    private fun rotateCurrentBitmap(deltaDegrees: Float) {
+        val current = selectedBitmap ?: return
+        if (isProcessing) return
+        val matrix = Matrix().apply { postRotate(deltaDegrees) }
+        val rotated = Bitmap.createBitmap(
+            current, 0, 0, current.width, current.height, matrix, true
+        )
+        setSelectedBitmap(rotated, autoScan = false)
     }
 
     private fun startScreenCaptureFlow() {
@@ -222,7 +399,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun checkOverlayAndStartScreenCapture() {
         if (!Settings.canDrawOverlays(this)) {
-            showToast("اسمح للتطبيق بالظهور فوق التطبيقات الأخرى لتفعيل الزر العائم")
+            showToast("اسمح للتطبيق بالظهور فوق التطبيقات الأخرى لتفعيل عدسة الشاشة")
             val intent = Intent(
                 Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                 Uri.parse("package:$packageName")
@@ -262,25 +439,29 @@ class MainActivity : AppCompatActivity() {
                 return
             }
 
-            setSelectedBitmap(bitmap)
+            setSelectedBitmap(bitmap, autoScan = true)
         } catch (_: Exception) {
             showToast("حدث خطأ أثناء فتح الصورة")
         }
     }
 
-    private fun setSelectedBitmap(bitmap: Bitmap) {
+    private fun setSelectedBitmap(bitmap: Bitmap, autoScan: Boolean) {
         selectedBitmap?.let { old ->
             if (old !== bitmap && !old.isRecycled) old.recycle()
         }
         selectedBitmap = bitmap
-        rotationDegrees = 0f
+        lastOcrResult = null
 
-        binding.previewImage.setImageBitmap(bitmap)
-        binding.previewImage.rotation = 0f
-        binding.previewImage.visibility = View.VISIBLE
+        binding.lensImageView.setImageOnly(bitmap)
+        binding.lensImageView.visibility = View.VISIBLE
         binding.imagePlaceholder.visibility = View.GONE
         binding.imageToolsLayout.visibility = View.VISIBLE
+        binding.lensControlsBar.visibility = View.GONE
         binding.btnExtract.isEnabled = true
+
+        if (autoScan) {
+            runExtraction()
+        }
     }
 
     private fun runExtraction() {
@@ -289,24 +470,38 @@ class MainActivity : AppCompatActivity() {
 
         isProcessing = true
         binding.btnExtract.isEnabled = false
-        binding.btnExtract.text = getString(R.string.btn_extracting)
+        binding.btnExtract.text = "جاري فحص الصورة وتحديد النصوص..."
         binding.progressBar.visibility = View.VISIBLE
 
         lifecycleScope.launch {
             try {
                 val result = ocrEngine.recognize(
                     source = bitmap,
-                    rotationDegrees = rotationDegrees,
+                    rotationDegrees = 0f,
                     enhance = binding.switchEnhance.isChecked,
                     mode = currentMode
                 )
 
+                lastOcrResult = result
+                binding.lensImageView.setImageAndBlocks(
+                    bitmap = bitmap,
+                    detectedBlocks = result.blocks,
+                    imageWidth = result.imageWidth,
+                    imageHeight = result.imageHeight,
+                    fillView = false
+                )
+
                 binding.resultEditText.setText(result.text)
+                binding.btnCopyAll.text = getString(R.string.btn_copy_all)
                 refreshOutputControls(result.confidence)
 
-                if (result.text.isNotBlank()) {
-                    showToast("تم استخراج النص بنجاح")
+                if (result.blocks.isNotEmpty()) {
+                    binding.lensControlsBar.visibility = View.VISIBLE
+                    binding.lensHintText.text =
+                        "تم تمييز ${result.blocks.size} نص — اضغط على أي نص لتحديده"
+                    showToast("تم تمييز ${result.blocks.size} نص في الصورة — اضغط على أي نص لتحديده")
                 } else {
+                    binding.lensControlsBar.visibility = View.GONE
                     showToast("لم يتم العثور على نص واضح في الصورة")
                 }
             } catch (e: Exception) {
@@ -368,6 +563,9 @@ class MainActivity : AppCompatActivity() {
     private fun showToast(message: String) {
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
     }
+
+    private fun dp(value: Int): Int =
+        (value * resources.displayMetrics.density).toInt()
 
     override fun onDestroy() {
         super.onDestroy()

@@ -6,7 +6,7 @@
     <string name="mode_arabic">عربي فقط</string>
     <string name="mode_english">إنجليزي فقط</string>
     <string name="mode_numbers">أرقام فقط</string>
-    <string name="btn_screen_capture">التقاط النص من الشاشة (زر عائم)</string>
+    <string name="btn_screen_capture">عدسة الشاشة (تحديد النصوص باللمس)</string>
     <string name="btn_gallery">المعرض</string>
     <string name="btn_camera">كاميرا مباشرة (بدون حفظ)</string>
     <string name="btn_rotate_left">تدوير يسار ↺</string>

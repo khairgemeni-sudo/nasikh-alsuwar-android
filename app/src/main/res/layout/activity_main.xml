@@ -147,11 +147,11 @@
                         app:backgroundTint="@color/primary_dark"
                         app:cornerRadius="12dp" />
 
-                    <!-- Image Preview Box -->
+                    <!-- Image Preview & Interactive Lens Box -->
                     <FrameLayout
                         android:id="@+id/imageFrame"
                         android:layout_width="match_parent"
-                        android:layout_height="220dp"
+                        android:layout_height="290dp"
                         android:layout_marginTop="12dp"
                         android:background="@color/bg">
 
@@ -165,14 +165,53 @@
                             android:textColor="@color/text_secondary"
                             android:textSize="14sp" />
 
-                        <ImageView
-                            android:id="@+id/previewImage"
+                        <com.nasikh.offlineocr.LensOverlayView
+                            android:id="@+id/lensImageView"
                             android:layout_width="match_parent"
                             android:layout_height="match_parent"
-                            android:contentDescription="@string/placeholder_image"
-                            android:scaleType="fitCenter"
                             android:visibility="gone" />
                     </FrameLayout>
+
+                    <!-- Lens Tap-to-Select Helper Bar -->
+                    <LinearLayout
+                        android:id="@+id/lensControlsBar"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal"
+                        android:visibility="gone">
+
+                        <TextView
+                            android:id="@+id/lensHintText"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:text="اضغط على أي نص مظلّل في الصورة لتحديده"
+                            android:textColor="@color/primary_dark"
+                            android:textSize="12sp"
+                            android:textStyle="bold" />
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnLensSelectAll"
+                            style="@style/Widget.Material3.Button.TextButton"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:minWidth="0dp"
+                            android:paddingHorizontal="8dp"
+                            android:text="تحديد الكل"
+                            android:textSize="12sp" />
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnLensExpand"
+                            style="@style/Widget.Material3.Button.TextButton"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:minWidth="0dp"
+                            android:paddingHorizontal="8dp"
+                            android:text="تكبير العدسة"
+                            android:textSize="12sp" />
+                    </LinearLayout>
 
                     <!-- Gallery & Camera Buttons -->
                     <LinearLayout

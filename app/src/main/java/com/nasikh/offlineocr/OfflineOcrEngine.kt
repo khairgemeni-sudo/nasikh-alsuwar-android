@@ -7,6 +7,7 @@ import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.Rect
 import com.googlecode.tesseract.android.TessBaseAPI
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -20,9 +21,19 @@ enum class OcrMode(val tessLang: String, val numbersOnly: Boolean = false) {
     NUMBERS("eng", numbersOnly = true)
 }
 
+data class OcrTextBlock(
+    val id: Int,
+    val text: String,
+    val box: Rect,
+    val confidence: Float
+)
+
 data class OcrResult(
     val text: String,
-    val confidence: Int
+    val confidence: Int,
+    val imageWidth: Int,
+    val imageHeight: Int,
+    val blocks: List<OcrTextBlock>
 )
 
 class OfflineOcrEngine(private val context: Context) {
@@ -55,7 +66,11 @@ class OfflineOcrEngine(private val context: Context) {
     ): OcrResult = withContext(Dispatchers.Default) {
         ensureModelsReady()
 
+        val rotatedDims = getRotatedDimensions(source.width, source.height, rotationDegrees)
         val processed = preprocessBitmap(source, rotationDegrees, enhance)
+        val scaleBackX = rotatedDims.first.toFloat() / processed.width.toFloat()
+        val scaleBackY = rotatedDims.second.toFloat() / processed.height.toFloat()
+
         val tess = TessBaseAPI()
         try {
             val initialized = tess.init(dataPath.absolutePath, mode.tessLang)
@@ -73,15 +88,66 @@ class OfflineOcrEngine(private val context: Context) {
             }
 
             tess.setImage(processed)
-            val text = (tess.utF8Text ?: "").trim()
-            val confidence = tess.meanConfidence()
-            OcrResult(text = text, confidence = confidence)
+            val fullText = (tess.utF8Text ?: "").trim()
+            val meanConf = tess.meanConfidence()
+
+            val blocks = mutableListOf<OcrTextBlock>()
+            val iterator = tess.resultIterator
+            if (iterator != null) {
+                try {
+                    val level = TessBaseAPI.PageIteratorLevel.RIL_TEXTLINE
+                    iterator.begin()
+                    var nextId = 0
+                    do {
+                        val lineText = iterator.getUTF8Text(level)?.trim().orEmpty()
+                        val rawRect = iterator.getBoundingRect(level)
+                        val lineConf = iterator.confidence(level)
+
+                        if (lineText.isNotEmpty() && rawRect != null &&
+                            rawRect.width() >= 6 && rawRect.height() >= 6 &&
+                            (lineConf >= 20f || lineText.any { it.isLetterOrDigit() })
+                        ) {
+                            val mappedRect = Rect(
+                                (rawRect.left * scaleBackX).toInt().coerceIn(0, rotatedDims.first),
+                                (rawRect.top * scaleBackY).toInt().coerceIn(0, rotatedDims.second),
+                                (rawRect.right * scaleBackX).toInt().coerceIn(0, rotatedDims.first),
+                                (rawRect.bottom * scaleBackY).toInt().coerceIn(0, rotatedDims.second)
+                            )
+                            if (mappedRect.width() > 4 && mappedRect.height() > 4) {
+                                blocks.add(
+                                    OcrTextBlock(
+                                        id = nextId++,
+                                        text = lineText,
+                                        box = mappedRect,
+                                        confidence = lineConf
+                                    )
+                                )
+                            }
+                        }
+                    } while (iterator.next(level))
+                } finally {
+                    iterator.delete()
+                }
+            }
+
+            OcrResult(
+                text = fullText,
+                confidence = meanConf,
+                imageWidth = rotatedDims.first,
+                imageHeight = rotatedDims.second,
+                blocks = blocks
+            )
         } finally {
             tess.recycle()
             if (processed !== source && !processed.isRecycled) {
                 processed.recycle()
             }
         }
+    }
+
+    private fun getRotatedDimensions(width: Int, height: Int, rotationDegrees: Float): Pair<Int, Int> {
+        val deg = ((rotationDegrees.toInt() % 360) + 360) % 360
+        return if (deg == 90 || deg == 270) Pair(height, width) else Pair(width, height)
     }
 
     private fun preprocessBitmap(
