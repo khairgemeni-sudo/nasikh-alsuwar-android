@@ -5,6 +5,7 @@
         <item name="colorPrimaryContainer">@color/primary_soft</item>
         <item name="colorOnPrimaryContainer">@color/primary_dark</item>
         <item name="android:colorBackground">@color/bg</item>
-        <item name="android:statusBarColor">@color/primary_dark</item>
+        <item name="android:statusBarColor">#0F172A</item>
+        <item name="android:navigationBarColor">#E9EFF7</item>
     </style>
 </resources>

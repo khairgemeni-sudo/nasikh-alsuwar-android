@@ -33,53 +33,46 @@ data class NeuralTextReport(
 )
 
 /**
- * On-Device Neural Network Inference Engine (Nasikh Offline AI v1).
- * Loads trained MLP weights & Arabic/English bigram language models from
- * assets/ai_model/nasikh_offline_ai_v1.json and runs 100% offline.
+ * On-Device Deep Neural Network Inference Engine (Nasikh-Offline-AI-v2).
+ * Runs 2-hidden-layer VisionStrategyMLP (10->32->16->5), TextQualityMLP (10->24->12->2),
+ * and Arabic/English Bigram LM + OCR repair dictionary 100% offline.
  */
 class OfflineNeuralAiModel(context: Context) {
 
-    private class NeuralMlp(
-        val inDim: Int,
-        val hiddenDim: Int,
-        val outDim: Int,
-        val w1: Array<FloatArray>,
-        val b1: FloatArray,
-        val w2: Array<FloatArray>,
-        val b2: FloatArray
-    ) {
+    private class DenseLayer(
+        val w: Array<FloatArray>,
+        val b: FloatArray
+    )
+
+    private class DeepNeuralMlp(private val layers: List<DenseLayer>) {
         fun predict(input: FloatArray): Pair<Int, FloatArray> {
-            val a1 = FloatArray(hiddenDim)
-            for (h in 0 until hiddenDim) {
-                var sum = b1[h]
-                val row = w1[h]
-                for (i in 0 until inDim) {
-                    sum += row[i] * input[i]
+            var cur = input
+            for (idx in layers.indices) {
+                val layer = layers[idx]
+                val out = FloatArray(layer.b.size)
+                val isLast = (idx == layers.lastIndex)
+                for (o in layer.b.indices) {
+                    var sum = layer.b[o]
+                    val row = layer.w[o]
+                    for (i in cur.indices) {
+                        sum += row[i] * cur[i]
+                    }
+                    out[o] = if (!isLast && sum < 0f) 0f else sum
                 }
-                a1[h] = if (sum > 0f) sum else 0f // ReLU
+                cur = out
             }
 
-            val logits = FloatArray(outDim)
             var maxLogit = Float.NEGATIVE_INFINITY
-            for (o in 0 until outDim) {
-                var sum = b2[o]
-                val row = w2[o]
-                for (h in 0 until hiddenDim) {
-                    sum += row[h] * a1[h]
-                }
-                logits[o] = sum
-                if (sum > maxLogit) maxLogit = sum
-            }
-
-            val probs = FloatArray(outDim)
+            for (v in cur) if (v > maxLogit) maxLogit = v
+            val probs = FloatArray(cur.size)
             var expSum = 0f
-            for (o in 0 until outDim) {
-                val e = exp((logits[o] - maxLogit).toDouble()).toFloat()
+            for (o in cur.indices) {
+                val e = exp((cur[o] - maxLogit).toDouble()).toFloat()
                 probs[o] = e
                 expSum += e
             }
             var bestIdx = 0
-            for (o in 0 until outDim) {
+            for (o in probs.indices) {
                 probs[o] = probs[o] / max(1e-7f, expSum)
                 if (probs[o] > probs[bestIdx]) bestIdx = o
             }
@@ -87,38 +80,40 @@ class OfflineNeuralAiModel(context: Context) {
         }
     }
 
-    private val visionMlp: NeuralMlp
-    private val textQualityMlp: NeuralMlp
+    private val visionMlp: DeepNeuralMlp
+    private val textQualityMlp: DeepNeuralMlp
     private val arBigrams: Map<String, Float>
     private val enBigrams: Map<String, Float>
+    private val arRepairs: Map<String, String>
     val modelName: String
 
     init {
         val rawJson = context.assets
-            .open("ai_model/nasikh_offline_ai_v1.json")
+            .open("ai_model/nasikh_offline_ai_v2.json")
             .bufferedReader(Charsets.UTF_8)
             .use { it.readText() }
         val root = JSONObject(rawJson)
-        modelName = root.optString("model_name", "Nasikh-Offline-AI-v1")
-        visionMlp = parseMlp(root.getJSONObject("vision_mlp"))
-        textQualityMlp = parseMlp(root.getJSONObject("text_quality_mlp"))
+        modelName = root.optString("model_name", "Nasikh-Offline-AI-v2")
+        visionMlp = parseDeepMlp(root.getJSONObject("vision_mlp"))
+        textQualityMlp = parseDeepMlp(root.getJSONObject("text_quality_mlp"))
         arBigrams = parseFloatMap(root.getJSONObject("ar_bigrams"))
         enBigrams = parseFloatMap(root.getJSONObject("en_bigrams"))
+        arRepairs = parseStringMap(root.optJSONObject("ar_repairs"))
     }
 
-    private fun parseMlp(obj: JSONObject): NeuralMlp {
-        val inDim = obj.getInt("in_dim")
-        val hiddenDim = obj.getInt("hidden_dim")
-        val outDim = obj.getInt("out_dim")
-        return NeuralMlp(
-            inDim = inDim,
-            hiddenDim = hiddenDim,
-            outDim = outDim,
-            w1 = parseMatrix(obj.getJSONArray("w1")),
-            b1 = parseVector(obj.getJSONArray("b1")),
-            w2 = parseMatrix(obj.getJSONArray("w2")),
-            b2 = parseVector(obj.getJSONArray("b2"))
-        )
+    private fun parseDeepMlp(obj: JSONObject): DeepNeuralMlp {
+        val layersArr = obj.getJSONArray("layers")
+        val list = ArrayList<DenseLayer>(layersArr.length())
+        for (i in 0 until layersArr.length()) {
+            val lObj = layersArr.getJSONObject(i)
+            list.add(
+                DenseLayer(
+                    w = parseMatrix(lObj.getJSONArray("w")),
+                    b = parseVector(lObj.getJSONArray("b"))
+                )
+            )
+        }
+        return DeepNeuralMlp(list)
     }
 
     private fun parseMatrix(arr: JSONArray): Array<FloatArray> =
@@ -137,10 +132,17 @@ class OfflineNeuralAiModel(context: Context) {
         return map
     }
 
-    /**
-     * Step 1 (Vision Neural Network): Extracts 10 visual features from the bitmap and predicts
-     * the optimal enhancement strategy (e.g., auto-invert dark mode, brighten low-light, denoise).
-     */
+    private fun parseStringMap(obj: JSONObject?): Map<String, String> {
+        if (obj == null) return emptyMap()
+        val map = LinkedHashMap<String, String>(obj.length())
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            map[k] = obj.getString(k)
+        }
+        return map
+    }
+
     fun predictVisionStrategy(bitmap: Bitmap): VisionPrediction {
         val sampleMax = 220
         val ratio = min(1f, sampleMax.toFloat() / max(bitmap.width, bitmap.height).toFloat())
@@ -185,7 +187,6 @@ class OfflineNeuralAiModel(context: Context) {
         val p90 = percentile(hist, n, 0.90f)
         val contrastSpan = (p90 - p10).coerceIn(0f, 1f)
 
-        // Estimate edge sharpness & local high-frequency noise
         var edgeSum = 0.0
         var noiseSum = 0.0
         var count = 0
@@ -226,9 +227,6 @@ class OfflineNeuralAiModel(context: Context) {
         return VisionPrediction(predicted, probs[classIdx])
     }
 
-    /**
-     * Applies the neural-predicted image preprocessing pipeline to maximize Arabic/English/Number OCR.
-     */
     fun enhanceBitmapWithStrategy(source: Bitmap, strategy: VisionStrategy): Bitmap {
         val w = source.width
         val h = source.height
@@ -246,9 +244,7 @@ class OfflineNeuralAiModel(context: Context) {
             val g = (c shr 8) and 0xFF
             val b = c and 0xFF
             var y = ((299 * r + 587 * g + 114 * b) / 1000).coerceIn(0, 255)
-            if (invert) {
-                y = 255 - y
-            }
+            if (invert) y = 255 - y
             if (gamma != 1.0) {
                 y = ((y / 255.0).pow(gamma) * 255.0).toInt().coerceIn(0, 255)
             }
@@ -256,14 +252,12 @@ class OfflineNeuralAiModel(context: Context) {
             hist[y]++
         }
 
-        // Optional 3x3 median denoise for noisy paper photos
         val denoised = if (strategy == VisionStrategy.NOISY_PAPER_PHOTO) {
             medianDenoise3x3(gray, w, h)
         } else {
             gray
         }
 
-        // Adaptive percentile contrast stretching
         val total = w * h
         val pLow = (percentile(hist, total, 0.02f) * 255f).toInt()
         val pHigh = (percentile(hist, total, 0.98f) * 255f).toInt()
@@ -274,12 +268,11 @@ class OfflineNeuralAiModel(context: Context) {
             stretched[i] = (((denoised[i] - pLow) * 255) / range).coerceIn(0, 255)
         }
 
-        // Sharpening strength adapted to neural strategy
         val sharpWeight = when (strategy) {
-            VisionStrategy.BLURRY_SMALL_TEXT -> 75
-            VisionStrategy.LOW_LIGHT_CAMERA -> 55
-            VisionStrategy.DARK_MODE_SCREENSHOT -> 45
-            VisionStrategy.NOISY_PAPER_PHOTO -> 35
+            VisionStrategy.BLURRY_SMALL_TEXT -> 78
+            VisionStrategy.LOW_LIGHT_CAMERA -> 56
+            VisionStrategy.DARK_MODE_SCREENSHOT -> 48
+            VisionStrategy.NOISY_PAPER_PHOTO -> 36
             VisionStrategy.CLEAN_DOCUMENT -> 35
         }
 
@@ -313,10 +306,6 @@ class OfflineNeuralAiModel(context: Context) {
         }
     }
 
-    /**
-     * Step 2 (Text Quality Neural Network + Bigram Language Model):
-     * Filters out UI-icon/border garbage boxes and repairs Arabic/English/Numeric OCR errors.
-     */
     fun filterAndRefineBlocks(
         blocks: List<OcrTextBlock>,
         mode: OcrMode
@@ -331,10 +320,14 @@ class OfflineNeuralAiModel(context: Context) {
                 continue
             }
 
-            val features = extractTextFeatures(cleanedLine, block.confidence, block.box.width(), block.box.height())
+            val features = extractTextFeatures(
+                cleanedLine,
+                block.confidence,
+                block.box.width(),
+                block.box.height()
+            )
             val (cls, probs) = textQualityMlp.predict(features)
 
-            // Keep if neural classifier predicts VALID_TEXT (class 1) or has high numeric/letter certainty
             val isValid = (cls == 1 && probs[1] >= 0.48f) ||
                 (cleanedLine.length >= 2 && cleanedLine.any { it.isDigit() } && block.confidence >= 40f)
 
@@ -428,12 +421,12 @@ class OfflineNeuralAiModel(context: Context) {
 
     private fun repairLineWithLanguageModel(line: String): String {
         var fixed = line.trim()
-        // Repair broken Arabic Lam-Alef ligatures common in OCR
+        for ((bad, good) in arRepairs) {
+            if (fixed.contains(bad)) {
+                fixed = fixed.replace(bad, good)
+            }
+        }
         fixed = fixed
-            .replace("ل ا", "لا")
-            .replace("ل أ", "لأ")
-            .replace("ل إ", "لإ")
-            .replace("ل آ", "لآ")
             .replace(Regex("""(?<=[0-9])[oO](?=[0-9])"""), "0")
             .replace(Regex("""(?<=[0-9])[lI|](?=[0-9])"""), "1")
             .replace(Regex("""(?<=[0-9])[sS](?=[0-9]{2,})"""), "5")

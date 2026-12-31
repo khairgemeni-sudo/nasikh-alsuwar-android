@@ -124,8 +124,38 @@ class MainActivity : AppCompatActivity() {
             runCatching { ocrEngine.ensureModelsReady() }
         }
 
+        setupInteractiveAnimations()
         setupListeners()
         applySectionUI()
+    }
+
+    private fun setupInteractiveAnimations() {
+        // Staggered smooth entrance for Liquid Glass cards and floating dock
+        MotionEffects.animateEntrance(binding.heroCard, delayMs = 40L, translateYDp = 22f)
+        MotionEffects.animateEntrance(binding.inputGlassCard, delayMs = 130L, translateYDp = 28f)
+        MotionEffects.animateEntrance(binding.outputGlassCard, delayMs = 220L, translateYDp = 32f)
+        MotionEffects.animateEntrance(binding.bottomDock, delayMs = 280L, translateYDp = 40f)
+
+        // Tactile spring press physics on all interactive controls
+        listOf(
+            binding.btnScreenCapture,
+            binding.btnGallery,
+            binding.btnCamera,
+            binding.btnExtract,
+            binding.btnCopyAll,
+            binding.btnAiPolish,
+            binding.btnCopyNumbers,
+            binding.btnConvertDigits,
+            binding.btnShare,
+            binding.btnApiKeySettings,
+            binding.dockOffline,
+            binding.dockLens,
+            binding.dockCameraOrb,
+            binding.dockOnline,
+            binding.dockGallery
+        ).forEach { view ->
+            MotionEffects.applyLiquidSpring(view)
+        }
     }
 
     private fun setupListeners() {
@@ -134,6 +164,26 @@ class MainActivity : AppCompatActivity() {
             if (!isChecked) return@addOnButtonCheckedListener
             isOnlineSection = (checkedId == R.id.btnSectionOnline)
             applySectionUI()
+            MotionEffects.pulsePop(binding.headerModeBadge)
+        }
+
+        // Floating Bottom Navigation Dock
+        binding.dockOffline.setOnClickListener {
+            binding.sectionToggleGroup.check(R.id.btnSectionOffline)
+            binding.mainScrollView.smoothScrollTo(0, 0)
+        }
+        binding.dockOnline.setOnClickListener {
+            binding.sectionToggleGroup.check(R.id.btnSectionOnline)
+            binding.mainScrollView.smoothScrollTo(0, 0)
+        }
+        binding.dockLens.setOnClickListener {
+            startScreenCaptureFlow()
+        }
+        binding.dockCameraOrb.setOnClickListener {
+            requestCameraAndLaunch()
+        }
+        binding.dockGallery.setOnClickListener {
+            pickImageLauncher.launch("image/*")
         }
 
         binding.btnApiKeySettings.setOnClickListener {
@@ -205,13 +255,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnCamera.setOnClickListener {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
-                PackageManager.PERMISSION_GRANTED
-            ) {
-                launchDirectCamera()
-            } else {
-                requestCameraPermissionLauncher.launch(Manifest.permission.CAMERA)
-            }
+            requestCameraAndLaunch()
         }
 
         binding.btnRotateLeft.setOnClickListener {
@@ -250,7 +294,8 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     AiTextEnhancer.enhanceText(text, currentMode.numbersOnly).enhancedText
                 }
-                copyToClipboard(toCopy, "تم نسخ النص المحسّن بنجاح")
+                copyToClipboard(toCopy, "تم نسخ النص المحسّن بنجاح ✨")
+                MotionEffects.pulsePop(binding.btnCopyAll)
             }
         }
 
@@ -300,15 +345,22 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun requestCameraAndLaunch() {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            launchDirectCamera()
+        } else {
+            requestCameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
     private fun applySectionUI() {
+        val activeColor = ContextCompat.getColor(this, R.color.primary)
+        val mutedColor = ContextCompat.getColor(this, R.color.text_secondary)
+
         if (isOnlineSection) {
             binding.headerModeBadge.text = getString(R.string.badge_online)
-            binding.sectionBannerCard.setCardBackgroundColor(
-                ContextCompat.getColor(this, R.color.online_soft)
-            )
-            binding.sectionBannerTitle.setTextColor(
-                ContextCompat.getColor(this, R.color.online_accent)
-            )
             binding.sectionBannerTitle.text = "قسم على نت — ذكاء اصطناعي سحابي ✨"
             binding.sectionBannerDesc.text = if (onlineAiEngine.hasApiKey()) {
                 "جاهز! يستخرج النصوص والخط اليدوي والجداول ويصحّحها بدقة فائقة عبر الذكاء الاصطناعي."
@@ -318,20 +370,18 @@ class MainActivity : AppCompatActivity() {
             binding.btnApiKeySettings.visibility = View.VISIBLE
             binding.btnExtract.text = "استخراج وتحسين بالذكاء الاصطناعي ✨"
             binding.btnAiPolish.text = "تدقيق AI أونلاين ✨"
+            binding.dockOnline.setTextColor(activeColor)
+            binding.dockOffline.setTextColor(mutedColor)
         } else {
             binding.headerModeBadge.text = getString(R.string.badge_offline)
-            binding.sectionBannerCard.setCardBackgroundColor(
-                ContextCompat.getColor(this, R.color.primary_soft)
-            )
-            binding.sectionBannerTitle.setTextColor(
-                ContextCompat.getColor(this, R.color.primary_dark)
-            )
-            binding.sectionBannerTitle.text = "قسم بلا نت — يعمل 100% محلياً"
+            binding.sectionBannerTitle.text = "النموذج العصبي المحلي (Nasikh-AI v2)"
             binding.sectionBannerDesc.text =
-                "يستخدم محرك القراءة المحلي + نموذج تحسين الصور والنصوص المدمج داخل جهازك بدون أي اتصال."
+                "يعمل 100% بدون نت • يعالج الشاشات الداكنة والإضاءة والضوضاء تلقائياً"
             binding.btnApiKeySettings.visibility = View.GONE
             binding.btnExtract.text = getString(R.string.btn_extract)
             binding.btnAiPolish.text = getString(R.string.btn_ai_polish)
+            binding.dockOffline.setTextColor(activeColor)
+            binding.dockOnline.setTextColor(mutedColor)
         }
     }
 
@@ -399,6 +449,7 @@ class MainActivity : AppCompatActivity() {
                         showingEnhancedView = true
                         binding.chipViewEnhanced.isChecked = true
                         setEditorText(polished)
+                        MotionEffects.pulsePop(binding.outputGlassCard)
                         showToast("تم تحسين وتدقيق النص بالذكاء الاصطناعي ✨")
                     }
                 } catch (e: Exception) {
@@ -415,6 +466,7 @@ class MainActivity : AppCompatActivity() {
             showingEnhancedView = true
             binding.chipViewEnhanced.isChecked = true
             setEditorText(res.enhancedText)
+            MotionEffects.pulsePop(binding.outputGlassCard)
             showToast("تم تنظيف وتحسين النص محلياً ✨")
         }
     }
@@ -453,7 +505,7 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.WHITE)
             textSize = 14f
             background = GradientDrawable().apply {
-                setColor(Color.argb(215, 15, 35, 30))
+                setColor(Color.argb(215, 15, 23, 42))
                 cornerRadius = dp(18).toFloat()
             }
             setPadding(dp(14), dp(8), dp(14), dp(8))
@@ -471,21 +523,21 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
-                setColor(Color.argb(235, 19, 34, 31))
-                cornerRadius = dp(18).toFloat()
+                setColor(Color.argb(235, 15, 23, 42))
+                cornerRadius = dp(22).toFloat()
             }
             setPadding(dp(10), dp(10), dp(10), dp(10))
         }
 
         lateinit var btnSelAll: Button
-        val btnCopy = makeDialogButton("نسخ المحدد المحسّن", "#0F766E").apply {
+        val btnCopy = makeDialogButton("نسخ المحدد المحسّن", "#2563EB").apply {
             isEnabled = false
             alpha = 0.45f
             setOnClickListener {
                 val rawSel = fullLens.getSelectedText()
                 if (rawSel.isNotBlank()) {
                     val polished = AiTextEnhancer.enhanceText(rawSel, currentMode.numbersOnly).enhancedText
-                    copyToClipboard(polished, "تم نسخ النص المحدد المحسّن")
+                    copyToClipboard(polished, "تم نسخ النص المحدد المحسّن ✨")
                     enhancedExtractedText = polished
                     setEditorText(polished)
                     dialog.dismiss()
@@ -493,13 +545,13 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        btnSelAll = makeDialogButton("تحديد الكل", "#115E59").apply {
+        btnSelAll = makeDialogButton("تحديد الكل", "#0EA5E9").apply {
             setOnClickListener {
                 if (fullLens.isAllSelected()) fullLens.clearSelection() else fullLens.selectAll()
             }
         }
 
-        val btnClose = makeDialogButton("إغلاق", "#526661").apply {
+        val btnClose = makeDialogButton("إغلاق", "#475569").apply {
             setOnClickListener { dialog.dismiss() }
         }
 
@@ -535,7 +587,7 @@ class MainActivity : AppCompatActivity() {
             isAllCaps = false
             background = GradientDrawable().apply {
                 setColor(Color.parseColor(hexColor))
-                cornerRadius = dp(10).toFloat()
+                cornerRadius = dp(12).toFloat()
             }
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -650,13 +702,13 @@ class MainActivity : AppCompatActivity() {
         binding.btnExtract.text = if (isOnlineSection) {
             "جاري الاستخراج والتحسين بالذكاء الاصطناعي..."
         } else {
-            "جاري فحص الصورة وتحسين النص محلياً..."
+            "النموذج العصبي يفحص الصورة ويحسّن النص..."
         }
         binding.progressBar.visibility = View.VISIBLE
+        binding.scanLaserView.startScanning()
 
         lifecycleScope.launch {
             try {
-                // Always run fast local block scan so Lens tap-to-select highlights appear on the photo
                 val localResult = ocrEngine.recognize(
                     source = bitmap,
                     rotationDegrees = 0f,
@@ -689,6 +741,7 @@ class MainActivity : AppCompatActivity() {
                     showingEnhancedView = true
                     binding.chipViewEnhanced.isChecked = true
                     setEditorText(enhancedExtractedText)
+                    MotionEffects.pulsePop(binding.outputGlassCard)
                     showToast("تم استخراج النص وتحسينه بالذكاء الاصطناعي ✨")
                 } else {
                     enhancedExtractedText = localResult.enhancedText
@@ -700,9 +753,10 @@ class MainActivity : AppCompatActivity() {
                         " • تصفية ${localResult.removedNoiseCount} ضوضاء"
                     } else ""
                     binding.sectionBannerDesc.text =
-                        "نموذج الذكاء المحلي (Nasikh-AI v1): ${localResult.aiVisionLabel}$noiseInfo"
+                        "النموذج العصبي (Nasikh-AI v2): ${localResult.aiVisionLabel}$noiseInfo"
 
                     if (enhancedExtractedText.isNotBlank()) {
+                        MotionEffects.pulsePop(binding.outputGlassCard)
                         showToast("النموذج المحلي: ${localResult.aiVisionLabel} ✨")
                     } else {
                         showToast("لم يتم العثور على نص واضح في الصورة")
@@ -715,6 +769,7 @@ class MainActivity : AppCompatActivity() {
                 binding.btnExtract.isEnabled = selectedBitmap != null
                 applySectionUI()
                 binding.progressBar.visibility = View.GONE
+                binding.scanLaserView.stopScanning()
             }
         }
     }
