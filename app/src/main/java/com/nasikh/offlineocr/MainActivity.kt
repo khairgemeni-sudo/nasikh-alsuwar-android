@@ -36,6 +36,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.exifinterface.media.ExifInterface
 import androidx.lifecycle.lifecycleScope
 import com.google.android.material.chip.Chip
 import com.nasikh.offlineocr.databinding.ActivityMainBinding
@@ -57,6 +58,7 @@ class MainActivity : AppCompatActivity() {
     private var isOnlineSection: Boolean = false
     private var currentMode: OcrMode = OcrMode.BOTH
     private var isProcessing: Boolean = false
+    private var lastAiStatusSummary: String? = null
 
     private val pickImageLauncher =
         registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
@@ -163,6 +165,7 @@ class MainActivity : AppCompatActivity() {
         binding.sectionToggleGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (!isChecked) return@addOnButtonCheckedListener
             isOnlineSection = (checkedId == R.id.btnSectionOnline)
+            lastAiStatusSummary = null
             applySectionUI()
             MotionEffects.pulsePop(binding.headerModeBadge)
         }
@@ -222,7 +225,7 @@ class MainActivity : AppCompatActivity() {
 
         binding.lensImageView.onSelectionChanged = { selectedBlocks ->
             if (selectedBlocks.isNotEmpty()) {
-                val selectedRaw = selectedBlocks.joinToString("\n") { it.text }
+                val selectedRaw = OfflineOcrEngine.reconstructReadingOrder(selectedBlocks)
                 val selectedEnhanced = AiTextEnhancer.enhanceText(
                     selectedRaw,
                     numbersOnly = currentMode.numbersOnly
@@ -339,8 +342,10 @@ class MainActivity : AppCompatActivity() {
             binding.lensImageView.clearSelection()
             rawExtractedText = ""
             enhancedExtractedText = ""
+            lastAiStatusSummary = null
             setEditorText("")
             binding.statsText.visibility = View.GONE
+            applySectionUI()
             refreshOutputControls(null)
         }
     }
@@ -362,7 +367,7 @@ class MainActivity : AppCompatActivity() {
         if (isOnlineSection) {
             binding.headerModeBadge.text = getString(R.string.badge_online)
             binding.sectionBannerTitle.text = "قسم على نت — ذكاء اصطناعي سحابي ✨"
-            binding.sectionBannerDesc.text = if (onlineAiEngine.hasApiKey()) {
+            binding.sectionBannerDesc.text = lastAiStatusSummary ?: if (onlineAiEngine.hasApiKey()) {
                 "جاهز! يستخرج النصوص والخط اليدوي والجداول ويصحّحها بدقة فائقة عبر الذكاء الاصطناعي."
             } else {
                 "أضف مفتاح Gemini API المجاني لتفعيل القراءة والتدقيق الفائق بالذكاء الاصطناعي."
@@ -374,9 +379,9 @@ class MainActivity : AppCompatActivity() {
             binding.dockOffline.setTextColor(mutedColor)
         } else {
             binding.headerModeBadge.text = getString(R.string.badge_offline)
-            binding.sectionBannerTitle.text = "النموذج العصبي المحلي (Nasikh-AI v2)"
-            binding.sectionBannerDesc.text =
-                "يعمل 100% بدون نت • يعالج الشاشات الداكنة والإضاءة والضوضاء تلقائياً"
+            binding.sectionBannerTitle.text = "النموذج الهجين المحلي (Nasikh-AI v3)"
+            binding.sectionBannerDesc.text = lastAiStatusSummary
+                ?: "يعمل 100% بدون نت • يقرأ الصور المقلوبة وأزرار التطبيقات والأرقام تلقائياً"
             binding.btnApiKeySettings.visibility = View.GONE
             binding.btnExtract.text = getString(R.string.btn_extract)
             binding.btnAiPolish.text = getString(R.string.btn_ai_polish)
@@ -653,9 +658,10 @@ class MainActivity : AppCompatActivity() {
                     decoder.isMutableRequired = true
                 }
             } else {
-                contentResolver.openInputStream(uri)?.use { stream ->
+                val decoded = contentResolver.openInputStream(uri)?.use { stream ->
                     BitmapFactory.decodeStream(stream)
                 }
+                if (decoded != null) applyUriExifOrientation(uri, decoded) else null
             }
 
             if (bitmap == null) {
@@ -669,10 +675,36 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun setSelectedBitmap(bitmap: Bitmap, autoScan: Boolean) {
-        selectedBitmap?.let { old ->
-            if (old !== bitmap && !old.isRecycled) old.recycle()
+    private fun applyUriExifOrientation(uri: Uri, bitmap: Bitmap): Bitmap {
+        val orientation = runCatching {
+            contentResolver.openInputStream(uri)?.use { stream ->
+                ExifInterface(stream).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL
+                )
+            }
+        }.getOrNull() ?: ExifInterface.ORIENTATION_NORMAL
+
+        val matrix = Matrix()
+        var needsTransform = true
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+            else -> needsTransform = false
         }
+        if (!needsTransform) return bitmap
+        val transformed = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        if (transformed !== bitmap && !bitmap.isRecycled) {
+            bitmap.recycle()
+        }
+        return transformed
+    }
+
+    private fun setSelectedBitmap(bitmap: Bitmap, autoScan: Boolean) {
+        val old = selectedBitmap
         selectedBitmap = bitmap
         lastOcrResult = null
 
@@ -682,6 +714,10 @@ class MainActivity : AppCompatActivity() {
         binding.imageToolsLayout.visibility = View.VISIBLE
         binding.lensControlsBar.visibility = View.GONE
         binding.btnExtract.isEnabled = true
+
+        if (old != null && old !== bitmap && !old.isRecycled) {
+            old.recycle()
+        }
 
         if (autoScan) {
             runExtraction()
@@ -702,7 +738,7 @@ class MainActivity : AppCompatActivity() {
         binding.btnExtract.text = if (isOnlineSection) {
             "جاري الاستخراج والتحسين بالذكاء الاصطناعي..."
         } else {
-            "النموذج العصبي يفحص الصورة ويحسّن النص..."
+            "جاري الفحص الذكي وكشف الاتجاه وتحديد النصوص..."
         }
         binding.progressBar.visibility = View.VISIBLE
         binding.scanLaserView.startScanning()
@@ -713,22 +749,50 @@ class MainActivity : AppCompatActivity() {
                     source = bitmap,
                     rotationDegrees = 0f,
                     enhance = binding.switchEnhance.isChecked,
-                    mode = currentMode
+                    mode = currentMode,
+                    autoDetectOrientation = true,
+                    keepOriginalCoords = false
                 )
 
+                val displayBitmap = if (localResult.detectedRotationDegrees != 0 &&
+                    localResult.correctedBitmap != null
+                ) {
+                    val corrected = localResult.correctedBitmap
+                    val old = selectedBitmap
+                    selectedBitmap = corrected
+                    // Bind the new upright bitmap BEFORE recycling the old bitmap
+                    binding.lensImageView.setImageAndBlocks(
+                        bitmap = corrected,
+                        detectedBlocks = localResult.blocks,
+                        imageWidth = localResult.imageWidth,
+                        imageHeight = localResult.imageHeight,
+                        fillView = false
+                    )
+                    if (old != null && old !== corrected && !old.isRecycled) {
+                        old.recycle()
+                    }
+                    showToast("تم تعديل اتجاه الصورة تلقائياً (${localResult.detectedRotationDegrees}°) ✨")
+                    corrected
+                } else {
+                    binding.lensImageView.setImageAndBlocks(
+                        bitmap = bitmap,
+                        detectedBlocks = localResult.blocks,
+                        imageWidth = localResult.imageWidth,
+                        imageHeight = localResult.imageHeight,
+                        fillView = false
+                    )
+                    bitmap
+                }
+
                 lastOcrResult = localResult
-                binding.lensImageView.setImageAndBlocks(
-                    bitmap = bitmap,
-                    detectedBlocks = localResult.blocks,
-                    imageWidth = localResult.imageWidth,
-                    imageHeight = localResult.imageHeight,
-                    fillView = false
-                )
 
                 if (localResult.blocks.isNotEmpty()) {
                     binding.lensControlsBar.visibility = View.VISIBLE
+                    val rotPart = if (localResult.detectedRotationDegrees != 0) {
+                        " • تدوير ${localResult.detectedRotationDegrees}°"
+                    } else ""
                     binding.lensHintText.text =
-                        "تم تمييز ${localResult.blocks.size} نص — اضغط على أي نص لتحديده"
+                        "تمييز ${localResult.blocks.size} كلمة/رقم$rotPart • المس أو اضغط مرتين للسطر"
                 } else {
                     binding.lensControlsBar.visibility = View.GONE
                 }
@@ -736,11 +800,16 @@ class MainActivity : AppCompatActivity() {
                 rawExtractedText = localResult.text
 
                 if (isOnlineSection) {
-                    val aiText = onlineAiEngine.extractAndEnhanceFromBitmap(bitmap, currentMode)
+                    val aiText = onlineAiEngine.extractAndEnhanceFromBitmap(displayBitmap, currentMode)
                     enhancedExtractedText = aiText.ifBlank { localResult.enhancedText }
                     showingEnhancedView = true
                     binding.chipViewEnhanced.isChecked = true
                     setEditorText(enhancedExtractedText)
+                    lastAiStatusSummary = if (localResult.detectedRotationDegrees != 0) {
+                        "ذكاء اصطناعي سحابي ✨ • تم تعديل اتجاه الصورة (${localResult.detectedRotationDegrees}°)"
+                    } else {
+                        "ذكاء اصطناعي سحابي ✨ • تم تمييز ${localResult.blocks.size} كلمة/رقم"
+                    }
                     MotionEffects.pulsePop(binding.outputGlassCard)
                     showToast("تم استخراج النص وتحسينه بالذكاء الاصطناعي ✨")
                 } else {
@@ -749,15 +818,18 @@ class MainActivity : AppCompatActivity() {
                     binding.chipViewEnhanced.isChecked = true
                     setEditorText(enhancedExtractedText)
 
-                    val noiseInfo = if (localResult.removedNoiseCount > 0) {
-                        " • تصفية ${localResult.removedNoiseCount} ضوضاء"
+                    val rotInfo = if (localResult.detectedRotationDegrees != 0) {
+                        " • تدوير ${localResult.detectedRotationDegrees}°"
                     } else ""
-                    binding.sectionBannerDesc.text =
-                        "النموذج العصبي (Nasikh-AI v2): ${localResult.aiVisionLabel}$noiseInfo"
+                    val noiseInfo = if (localResult.removedNoiseCount > 0) {
+                        " • تصفية ${localResult.removedNoiseCount}"
+                    } else ""
+                    lastAiStatusSummary =
+                        "النموذج المحلي v3: ${localResult.aiVisionLabel}$rotInfo • ${localResult.blocks.size} كلمة/رقم$noiseInfo"
 
                     if (enhancedExtractedText.isNotBlank()) {
                         MotionEffects.pulsePop(binding.outputGlassCard)
-                        showToast("النموذج المحلي: ${localResult.aiVisionLabel} ✨")
+                        showToast("تم تمييز ${localResult.blocks.size} كلمة/رقم (${localResult.aiVisionLabel}) ✨")
                     } else {
                         showToast("لم يتم العثور على نص واضح في الصورة")
                     }

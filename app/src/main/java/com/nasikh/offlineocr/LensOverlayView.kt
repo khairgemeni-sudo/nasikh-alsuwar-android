@@ -6,16 +6,19 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
+import android.os.SystemClock
 import android.util.AttributeSet
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import kotlin.math.abs
 
 /**
- * Google-Lens-style interactive overlay view.
- * Draws a crisp image/screenshot with glowing highlights over every detected text line.
- * - Tap any highlighted text to select/deselect it immediately.
- * - Drag your finger across multiple highlighted texts to select them together.
+ * Google-Lens-style interactive word-level overlay view in Liquid Glass style.
+ * - Single tap any highlighted word/number to select or deselect it immediately.
+ * - Double tap any word to select or deselect the entire line.
+ * - Drag across multiple words/lines to sweep-select them together.
+ * - Always returns selected text in natural BiDi reading order.
  */
 class LensOverlayView @JvmOverloads constructor(
     context: Context,
@@ -36,29 +39,29 @@ class LensOverlayView @JvmOverloads constructor(
     var onEmptyTap: (() -> Unit)? = null
 
     private val unselectedFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(105, 255, 255, 255)
+        color = Color.argb(72, 255, 255, 255)
         style = Paint.Style.FILL
     }
 
     private val unselectedStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(215, 20, 184, 166)
+        color = Color.argb(215, 56, 189, 248)
         style = Paint.Style.STROKE
-        strokeWidth = dp(1.6f)
+        strokeWidth = dp(1.4f)
     }
 
     private val selectedFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(135, 15, 118, 110)
+        color = Color.argb(145, 37, 99, 235)
         style = Paint.Style.FILL
     }
 
     private val selectedStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#2DD4BF")
+        color = Color.parseColor("#7DD3FC")
         style = Paint.Style.STROKE
-        strokeWidth = dp(2.6f)
+        strokeWidth = dp(2.4f)
     }
 
     private val dimScrimPaint = Paint().apply {
-        color = Color.argb(42, 0, 0, 0)
+        color = Color.argb(36, 0, 0, 0)
         style = Paint.Style.FILL
     }
 
@@ -69,6 +72,8 @@ class LensOverlayView @JvmOverloads constructor(
     private var downY = 0f
     private var isDraggingSelection = false
     private val dragVisitedIds = HashSet<Int>()
+    private var lastTapBlockId = -1
+    private var lastTapTimeMs = 0L
 
     fun setImageAndBlocks(
         bitmap: Bitmap?,
@@ -115,7 +120,7 @@ class LensOverlayView @JvmOverloads constructor(
         blocks.filter { it.id in selectedIds }
 
     fun getSelectedText(): String =
-        getSelectedBlocks().joinToString("\n") { it.text }
+        OfflineOcrEngine.reconstructReadingOrder(getSelectedBlocks())
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
@@ -145,7 +150,7 @@ class LensOverlayView @JvmOverloads constructor(
 
         val scaleX = imageDestRect.width() / ocrWidth.toFloat()
         val scaleY = imageDestRect.height() / ocrHeight.toFloat()
-        val pad = dp(2.5f)
+        val pad = dp(2.0f)
 
         for (block in blocks) {
             val left = (imageDestRect.left + block.box.left * scaleX - pad)
@@ -173,7 +178,6 @@ class LensOverlayView @JvmOverloads constructor(
 
         if (blocks.isEmpty()) return
 
-        // Subtle scrim makes white/teal text highlights pop clearly like Google Lens
         canvas.drawRect(imageDestRect, dimScrimPaint)
 
         for (i in blocks.indices) {
@@ -216,6 +220,7 @@ class LensOverlayView @JvmOverloads constructor(
                     if (hitIdx >= 0) {
                         val id = blocks[hitIdx].id
                         if (dragVisitedIds.add(id) && selectedIds.add(id)) {
+                            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                             invalidate()
                             notifySelectionChanged()
                         }
@@ -229,9 +234,28 @@ class LensOverlayView @JvmOverloads constructor(
                 if (!isDraggingSelection) {
                     val hitIdx = findHitBlockIndex(event.x, event.y)
                     if (hitIdx >= 0) {
-                        val id = blocks[hitIdx].id
-                        if (!selectedIds.remove(id)) {
-                            selectedIds.add(id)
+                        val tapped = blocks[hitIdx]
+                        val now = SystemClock.uptimeMillis()
+                        performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+
+                        if (tapped.id == lastTapBlockId && (now - lastTapTimeMs) <= 320L) {
+                            // Double-tap: select/toggle entire line
+                            val lineIds = blocks.filter { it.lineGroupId == tapped.lineGroupId }.map { it.id }
+                            val allLineSelected = lineIds.all { it in selectedIds }
+                            if (allLineSelected) {
+                                selectedIds.removeAll(lineIds.toSet())
+                            } else {
+                                selectedIds.addAll(lineIds)
+                            }
+                            lastTapBlockId = -1
+                            lastTapTimeMs = 0L
+                        } else {
+                            // Single tap: toggle word/number capsule
+                            if (!selectedIds.remove(tapped.id)) {
+                                selectedIds.add(tapped.id)
+                            }
+                            lastTapBlockId = tapped.id
+                            lastTapTimeMs = now
                         }
                         invalidate()
                         notifySelectionChanged()
@@ -249,11 +273,9 @@ class LensOverlayView @JvmOverloads constructor(
     }
 
     private fun findHitBlockIndex(x: Float, y: Float): Int {
-        // First pass: exact hit inside any highlight box
         for (i in mappedRects.indices) {
             if (mappedRects[i].contains(x, y)) return i
         }
-        // Second pass: generous thumb-friendly padding around boxes
         for (i in mappedRects.indices) {
             val r = mappedRects[i]
             if (x >= r.left - touchPad && x <= r.right + touchPad &&

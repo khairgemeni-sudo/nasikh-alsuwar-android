@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """
-Trains the upgraded On-Device Offline AI Model (Nasikh-Offline-AI-v2) for Android:
-1. VisionStrategyMLP (10 -> 32 -> 16 -> 5): Deep 2-hidden-layer neural classifier
+Trains the upgraded On-Device Offline AI Model (Nasikh-Offline-AI-v3) for Android:
+1. VisionStrategyMLP (10 -> 32 -> 16 -> 6): Deep 2-hidden-layer neural classifier
    predicting the optimal pre-OCR image enhancement pipeline:
-   (Clean Document, Dark Mode Screenshot, Low-Light Camera, Blurry Small Text, Noisy Paper).
+   (Clean Document, Dark Mode Screenshot, Low-Light Camera, Blurry Small Text,
+    Noisy Paper Photo, Mixed UI Screenshot).
 2. TextQualityMLP (10 -> 24 -> 12 -> 2): Deep 2-hidden-layer neural classifier
-   filtering UI icon / border / speck OCR false positives.
-3. Expanded Arabic & English Bigram Language Model + Contextual OCR Correction Map.
+   that keeps short Arabic/English UI labels and single/short numbers while
+   filtering out pure symbol/punctuation junk and ultra-low-confidence specks.
+3. Expanded Arabic (380) & English (320) Bigram Language Models + Arabic OCR repair map.
 
 Exports trained weights directly to:
-  app/src/main/assets/ai_model/nasikh_offline_ai_v2.json
+  app/src/main/assets/ai_model/nasikh_offline_ai_v3.json
 """
 
 import json
@@ -69,7 +71,7 @@ class DeepMLP:
         best = max(range(len(probs)), key=lambda i: probs[i])
         return best, probs
 
-    def train(self, dataset, epochs=38, lr=0.035, l2=1e-4):
+    def train(self, dataset, epochs=42, lr=0.035, l2=1e-4):
         num_layers = len(self.weights)
         for epoch in range(epochs):
             random.shuffle(dataset)
@@ -133,132 +135,173 @@ def clamp(v, lo=0.0, hi=1.0):
     return max(lo, min(hi, v))
 
 
-def generate_vision_dataset(n_per_class=700):
+def generate_vision_dataset(n_per_class=750):
+    """
+    10 features:
+      [mean_lum, std_lum, dark_ratio, bright_ratio, p10, p90,
+       contrast_span, edge_sharpness, noise_level, size_norm]
+    6 classes:
+      0: CLEAN_DOCUMENT
+      1: DARK_MODE_SCREENSHOT
+      2: LOW_LIGHT_CAMERA
+      3: BLURRY_SMALL_TEXT
+      4: NOISY_PAPER_PHOTO
+      5: MIXED_UI_SCREENSHOT
+    """
     data = []
     for _ in range(n_per_class):
-        # 0: CLEAN_DOCUMENT
-        mean_l = clamp(random.gauss(0.84, 0.08), 0.64, 0.98)
-        p10 = clamp(random.gauss(0.18, 0.09), 0.02, 0.40)
-        p90 = clamp(random.gauss(0.95, 0.04), 0.84, 1.0)
+        # 0: CLEAN_DOCUMENT (mostly bright background with dark text)
+        mean_l = clamp(random.gauss(0.86, 0.06), 0.72, 0.99)
+        p10 = clamp(random.gauss(0.22, 0.09), 0.02, 0.48)
+        p90 = clamp(random.gauss(0.96, 0.03), 0.86, 1.0)
         data.append(([
             mean_l,
-            clamp(random.gauss(0.24, 0.05), 0.12, 0.40),
-            clamp(random.gauss(0.11, 0.06), 0.02, 0.28),
-            clamp(random.gauss(0.80, 0.10), 0.58, 0.97),
+            clamp(random.gauss(0.20, 0.05), 0.08, 0.34),
+            clamp(random.gauss(0.06, 0.03), 0.01, 0.13),
+            clamp(random.gauss(0.84, 0.07), 0.70, 0.98),
             p10, p90, clamp(p90 - p10),
-            clamp(random.gauss(0.72, 0.12), 0.44, 0.98),
-            clamp(random.gauss(0.12, 0.06), 0.01, 0.28),
-            clamp(random.gauss(0.76, 0.16), 0.44, 1.0),
+            clamp(random.gauss(0.70, 0.12), 0.44, 0.96),
+            clamp(random.gauss(0.10, 0.05), 0.01, 0.24),
+            clamp(random.gauss(0.78, 0.15), 0.48, 1.0),
         ], 0))
 
-        # 1: DARK_MODE_SCREENSHOT
-        mean_l = clamp(random.gauss(0.18, 0.08), 0.02, 0.39)
-        p10 = clamp(random.gauss(0.06, 0.04), 0.0, 0.18)
-        p90 = clamp(random.gauss(0.70, 0.18), 0.26, 0.98)
+        # 1: DARK_MODE_SCREENSHOT (mostly dark background with bright text)
+        mean_l = clamp(random.gauss(0.16, 0.07), 0.02, 0.32)
+        p10 = clamp(random.gauss(0.05, 0.03), 0.0, 0.14)
+        p90 = clamp(random.gauss(0.62, 0.18), 0.22, 0.92)
         data.append(([
             mean_l,
-            clamp(random.gauss(0.22, 0.08), 0.08, 0.42),
-            clamp(random.gauss(0.78, 0.11), 0.55, 0.98),
-            clamp(random.gauss(0.10, 0.06), 0.01, 0.28),
+            clamp(random.gauss(0.20, 0.07), 0.06, 0.36),
+            clamp(random.gauss(0.82, 0.09), 0.62, 0.98),
+            clamp(random.gauss(0.07, 0.04), 0.0, 0.18),
             p10, p90, clamp(p90 - p10),
-            clamp(random.gauss(0.68, 0.15), 0.34, 0.98),
-            clamp(random.gauss(0.10, 0.06), 0.01, 0.26),
-            clamp(random.gauss(0.72, 0.18), 0.34, 1.0),
+            clamp(random.gauss(0.66, 0.14), 0.34, 0.96),
+            clamp(random.gauss(0.09, 0.05), 0.01, 0.22),
+            clamp(random.gauss(0.75, 0.16), 0.40, 1.0),
         ], 1))
 
-        # 2: LOW_LIGHT_CAMERA
-        mean_l = clamp(random.gauss(0.40, 0.09), 0.21, 0.58)
-        p10 = clamp(random.gauss(0.20, 0.07), 0.07, 0.38)
-        p90 = clamp(random.gauss(0.58, 0.09), 0.39, 0.74)
+        # 2: LOW_LIGHT_CAMERA (dim gray, compressed dynamic range)
+        mean_l = clamp(random.gauss(0.40, 0.08), 0.22, 0.56)
+        p10 = clamp(random.gauss(0.22, 0.06), 0.08, 0.38)
+        p90 = clamp(random.gauss(0.56, 0.08), 0.38, 0.72)
         data.append(([
             mean_l,
-            clamp(random.gauss(0.11, 0.04), 0.04, 0.22),
-            clamp(random.gauss(0.32, 0.12), 0.10, 0.55),
-            clamp(random.gauss(0.08, 0.06), 0.0, 0.25),
+            clamp(random.gauss(0.11, 0.03), 0.04, 0.20),
+            clamp(random.gauss(0.32, 0.10), 0.10, 0.54),
+            clamp(random.gauss(0.07, 0.05), 0.0, 0.20),
             p10, p90, clamp(p90 - p10),
-            clamp(random.gauss(0.38, 0.12), 0.15, 0.65),
-            clamp(random.gauss(0.36, 0.10), 0.18, 0.60),
+            clamp(random.gauss(0.36, 0.11), 0.14, 0.62),
+            clamp(random.gauss(0.35, 0.09), 0.18, 0.56),
             clamp(random.gauss(0.68, 0.18), 0.35, 1.0),
         ], 2))
 
-        # 3: BLURRY_SMALL_TEXT
-        mean_l = clamp(random.gauss(0.68, 0.14), 0.42, 0.92)
-        p10 = clamp(random.gauss(0.32, 0.10), 0.15, 0.55)
-        p90 = clamp(random.gauss(0.84, 0.09), 0.65, 0.96)
+        # 3: BLURRY_SMALL_TEXT (low sharpness and/or small resolution)
+        mean_l = clamp(random.gauss(0.68, 0.13), 0.42, 0.92)
+        p10 = clamp(random.gauss(0.34, 0.10), 0.16, 0.56)
+        p90 = clamp(random.gauss(0.84, 0.08), 0.65, 0.96)
         data.append(([
             mean_l,
             clamp(random.gauss(0.15, 0.05), 0.06, 0.28),
-            clamp(random.gauss(0.14, 0.08), 0.02, 0.35),
-            clamp(random.gauss(0.55, 0.16), 0.25, 0.85),
+            clamp(random.gauss(0.13, 0.07), 0.02, 0.32),
+            clamp(random.gauss(0.54, 0.16), 0.25, 0.85),
             p10, p90, clamp(p90 - p10),
             clamp(random.gauss(0.18, 0.08), 0.03, 0.34),
-            clamp(random.gauss(0.18, 0.08), 0.04, 0.36),
-            clamp(random.gauss(0.28, 0.13), 0.08, 0.52),
+            clamp(random.gauss(0.17, 0.08), 0.04, 0.34),
+            clamp(random.gauss(0.28, 0.12), 0.08, 0.50),
         ], 3))
 
-        # 4: NOISY_PAPER_PHOTO
-        mean_l = clamp(random.gauss(0.66, 0.12), 0.44, 0.88)
-        p10 = clamp(random.gauss(0.22, 0.09), 0.06, 0.42)
+        # 4: NOISY_PAPER_PHOTO (speckled/textured paper, high noise)
+        mean_l = clamp(random.gauss(0.66, 0.11), 0.44, 0.88)
+        p10 = clamp(random.gauss(0.24, 0.09), 0.06, 0.42)
         p90 = clamp(random.gauss(0.86, 0.08), 0.68, 0.97)
         data.append(([
             mean_l,
             clamp(random.gauss(0.21, 0.06), 0.10, 0.36),
-            clamp(random.gauss(0.18, 0.09), 0.05, 0.40),
-            clamp(random.gauss(0.50, 0.15), 0.20, 0.82),
+            clamp(random.gauss(0.18, 0.09), 0.05, 0.38),
+            clamp(random.gauss(0.49, 0.15), 0.20, 0.80),
             p10, p90, clamp(p90 - p10),
-            clamp(random.gauss(0.56, 0.14), 0.32, 0.86),
-            clamp(random.gauss(0.68, 0.13), 0.45, 0.96),
+            clamp(random.gauss(0.55, 0.13), 0.32, 0.86),
+            clamp(random.gauss(0.68, 0.12), 0.46, 0.96),
             clamp(random.gauss(0.72, 0.16), 0.40, 1.0),
         ], 4))
+
+        # 5: MIXED_UI_SCREENSHOT (both dark/colored regions and bright cards, sharp & low noise)
+        dark_r = clamp(random.uniform(0.14, 0.55))
+        bright_r = clamp(random.uniform(0.25, min(0.72, 0.94 - dark_r)))
+        mean_l = clamp(0.15 * dark_r + 0.88 * bright_r + 0.5 * (1.0 - dark_r - bright_r) + random.gauss(0.0, 0.04), 0.32, 0.78)
+        p10 = clamp(random.gauss(0.10, 0.05), 0.01, 0.22)
+        p90 = clamp(random.gauss(0.92, 0.05), 0.78, 0.99)
+        data.append(([
+            mean_l,
+            clamp(random.gauss(0.32, 0.06), 0.20, 0.48),
+            dark_r,
+            bright_r,
+            p10, p90, clamp(p90 - p10),
+            clamp(random.gauss(0.76, 0.12), 0.48, 0.99),
+            clamp(random.gauss(0.11, 0.05), 0.01, 0.25),
+            clamp(random.gauss(0.78, 0.15), 0.45, 1.0),
+        ], 5))
 
     return data
 
 
-def generate_text_quality_dataset(n_per_class=1400):
+def generate_text_quality_dataset(n_per_class=1600):
+    """
+    10 features:
+      [len_norm, alnum_ratio, arabic_ratio, latin_ratio, digit_ratio,
+       symbol_ratio, tess_conf_norm, bigram_score, aspect_ratio_norm, word_count_norm]
+    Classes:
+      0: NOISE (pure punctuation/symbol junk or ultra-low-confidence non-alnum specks)
+      1: VALID_TEXT (Arabic, English, mixed, numbers, short UI labels, short numbers)
+    """
     data = []
     for _ in range(n_per_class):
-        noise_type = random.choice(["icon", "symbols", "low_conf_junk"])
-        if noise_type == "icon":
+        # 0: NOISE — strictly junk symbols or ultra-low-conf specks
+        noise_type = random.choice(["symbols_junk", "ultra_low_conf_speck", "line_border"])
+        if noise_type == "symbols_junk":
             data.append(([
-                clamp(random.gauss(0.05, 0.03), 0.01, 0.12),
-                clamp(random.gauss(0.35, 0.20), 0.0, 0.70),
-                clamp(random.gauss(0.05, 0.06), 0.0, 0.20),
-                clamp(random.gauss(0.25, 0.18), 0.0, 0.60),
-                clamp(random.gauss(0.05, 0.06), 0.0, 0.20),
-                clamp(random.gauss(0.62, 0.20), 0.25, 1.0),
-                clamp(random.gauss(0.24, 0.13), 0.0, 0.48),
-                clamp(random.gauss(0.14, 0.10), 0.0, 0.35),
-                clamp(random.gauss(0.12, 0.07), 0.03, 0.30),
-                clamp(random.gauss(0.08, 0.04), 0.05, 0.20),
+                clamp(random.gauss(0.10, 0.07), 0.02, 0.32),
+                clamp(random.gauss(0.12, 0.09), 0.0, 0.32),
+                clamp(random.gauss(0.02, 0.03), 0.0, 0.12),
+                clamp(random.gauss(0.07, 0.06), 0.0, 0.22),
+                clamp(random.gauss(0.03, 0.04), 0.0, 0.12),
+                clamp(random.gauss(0.86, 0.08), 0.65, 1.0),
+                clamp(random.gauss(0.28, 0.16), 0.0, 0.60),
+                clamp(random.gauss(0.10, 0.06), 0.0, 0.25),
+                clamp(random.gauss(0.35, 0.25), 0.04, 0.95),
+                clamp(random.gauss(0.10, 0.04), 0.05, 0.22),
             ], 0))
-        elif noise_type == "symbols":
+        elif noise_type == "ultra_low_conf_speck":
             data.append(([
-                clamp(random.gauss(0.12, 0.08), 0.02, 0.35),
-                clamp(random.gauss(0.15, 0.10), 0.0, 0.35),
-                0.0,
-                clamp(random.gauss(0.10, 0.08), 0.0, 0.25),
-                clamp(random.gauss(0.05, 0.05), 0.0, 0.15),
-                clamp(random.gauss(0.84, 0.10), 0.62, 1.0),
-                clamp(random.gauss(0.30, 0.16), 0.0, 0.62),
-                clamp(random.gauss(0.08, 0.07), 0.0, 0.25),
-                clamp(random.gauss(0.40, 0.25), 0.05, 0.95),
-                clamp(random.gauss(0.10, 0.06), 0.05, 0.25),
+                clamp(random.gauss(0.05, 0.03), 0.01, 0.14),
+                clamp(random.gauss(0.24, 0.11), 0.0, 0.44),
+                clamp(random.gauss(0.05, 0.05), 0.0, 0.18),
+                clamp(random.gauss(0.15, 0.09), 0.0, 0.35),
+                clamp(random.gauss(0.02, 0.03), 0.0, 0.10),
+                clamp(random.gauss(0.76, 0.11), 0.56, 1.0),
+                clamp(random.gauss(0.12, 0.06), 0.0, 0.24),
+                clamp(random.gauss(0.12, 0.07), 0.0, 0.28),
+                clamp(random.gauss(0.11, 0.06), 0.02, 0.28),
+                clamp(random.gauss(0.10, 0.02), 0.08, 0.16),
             ], 0))
         else:
             data.append(([
-                clamp(random.gauss(0.10, 0.06), 0.02, 0.25),
-                clamp(random.gauss(0.48, 0.16), 0.15, 0.75),
-                clamp(random.gauss(0.15, 0.12), 0.0, 0.40),
-                clamp(random.gauss(0.28, 0.15), 0.0, 0.55),
-                clamp(random.gauss(0.05, 0.06), 0.0, 0.20),
-                clamp(random.gauss(0.48, 0.15), 0.25, 0.80),
-                clamp(random.gauss(0.16, 0.09), 0.0, 0.32),
-                clamp(random.gauss(0.16, 0.09), 0.0, 0.32),
-                clamp(random.gauss(0.20, 0.12), 0.05, 0.50),
-                clamp(random.gauss(0.10, 0.05), 0.05, 0.25),
+                clamp(random.gauss(0.08, 0.05), 0.02, 0.24),
+                clamp(random.gauss(0.18, 0.10), 0.0, 0.38),
+                0.0,
+                clamp(random.gauss(0.14, 0.09), 0.0, 0.32),
+                0.0,
+                clamp(random.gauss(0.82, 0.10), 0.65, 1.0),
+                clamp(random.gauss(0.18, 0.08), 0.0, 0.34),
+                clamp(random.gauss(0.09, 0.06), 0.0, 0.22),
+                clamp(random.gauss(0.78, 0.16), 0.45, 1.0),
+                clamp(random.gauss(0.10, 0.02), 0.08, 0.16),
             ], 0))
 
-        text_type = random.choice(["arabic", "english", "numbers", "mixed"])
+        # 1: VALID_TEXT — including short UI labels and single/short numbers!
+        text_type = random.choice([
+            "arabic", "english", "numbers", "mixed", "short_ui_label", "short_number"
+        ])
         if text_type == "arabic":
             data.append(([
                 clamp(random.gauss(0.45, 0.22), 0.08, 1.0),
@@ -287,7 +330,7 @@ def generate_text_quality_dataset(n_per_class=1400):
             ], 1))
         elif text_type == "numbers":
             data.append(([
-                clamp(random.gauss(0.22, 0.14), 0.05, 0.65),
+                clamp(random.gauss(0.24, 0.14), 0.05, 0.65),
                 clamp(random.gauss(0.86, 0.10), 0.62, 1.0),
                 0.0,
                 clamp(random.gauss(0.04, 0.05), 0.0, 0.18),
@@ -297,6 +340,36 @@ def generate_text_quality_dataset(n_per_class=1400):
                 clamp(random.gauss(0.65, 0.15), 0.35, 0.95),
                 clamp(random.gauss(0.38, 0.18), 0.12, 0.85),
                 clamp(random.gauss(0.14, 0.10), 0.05, 0.45),
+            ], 1))
+        elif text_type == "short_ui_label":
+            is_ar = random.random() < 0.5
+            ar_r = clamp(random.gauss(0.85, 0.12), 0.60, 1.0) if is_ar else 0.0
+            la_r = 0.0 if is_ar else clamp(random.gauss(0.85, 0.12), 0.60, 1.0)
+            data.append(([
+                clamp(random.uniform(0.04, 0.15)),
+                clamp(random.uniform(0.72, 1.0)),
+                ar_r,
+                la_r,
+                clamp(random.gauss(0.06, 0.08), 0.0, 0.25),
+                clamp(random.gauss(0.06, 0.06), 0.0, 0.22),
+                clamp(random.uniform(0.35, 0.98)),
+                clamp(random.gauss(0.62, 0.18), 0.28, 0.96),
+                clamp(random.uniform(0.08, 0.35)),
+                0.10,
+            ], 1))
+        elif text_type == "short_number":
+            # Single digits, badges, "5", "6", "4K", "99%", "$12"
+            data.append(([
+                clamp(random.uniform(0.02, 0.12)),
+                clamp(random.uniform(0.70, 1.0)),
+                0.0,
+                clamp(random.gauss(0.12, 0.15), 0.0, 0.45),
+                clamp(random.uniform(0.55, 1.0)),
+                clamp(random.gauss(0.08, 0.08), 0.0, 0.28),
+                clamp(random.uniform(0.35, 0.98)),
+                clamp(random.gauss(0.65, 0.08), 0.45, 0.80),
+                clamp(random.uniform(0.08, 0.35)),
+                0.10,
             ], 1))
         else:
             data.append(([
@@ -334,6 +407,12 @@ def train_language_models():
     يوليو أغسطس سبتمبر أكتوبر نوفمبر ديسمبر ريال يمني ريال سعودي دولار أمريكي درهم دينار جنيه
     ألف مليون مئة عشرة واحد اثنان ثلاثة أربعة خمسة ستة سبعة ثمانية تسعة صفر
     وثيقة رسمية شهادة تخرج عقد عمل كشف حساب إيصال استلام تذكرة سفر حجز فندقي
+    بحث رجوع التالي السابق إغلاق فتح حفظ تعديل حذف مشاركة إرسال تحميل تنزيل تسجيل الدخول
+    إنشاء حساب كلمة المرور رمز التحقق إشعارات رسائل محادثة اتصال فيديو صورة ملف مستند
+    الرئيسية الملف الشخصي القائمة الرئيسية متابعة إعجاب تعليق رد تحويل رصيد سحب إيداع دفع
+    بلا نت على نت المعرض الكاميرا العدسة نسخ المحدد تحديد الكل مسح تدوير يسار يمين تكبير
+    حالة الطلب رقم العملية المرسل المستلم العمولة الرصيد المتاح البنك الأهلي الكريمي بنك اليمن
+    واتساب تيليجرام فيسبوك انستغرام تويتر يوتيوب خرائط جوجل متجر التطبيقات الإعدادات العامة
     """
 
     english_corpus = """
@@ -347,9 +426,16 @@ def train_language_models():
     Username Password Verification Code Security Alert System Update Version Download Ready
     Hello World Thank You Please Confirm Your Details Before Submitting The Form Successfully
     Liquid Glass Interface Smooth Animation Camera Capture Screen Lens Offline Privacy First
+    Back Next Cancel Save Edit Delete Done Close Open Continue Submit Confirm Retry Refresh
+    Messages Notifications Calls Contacts Gallery Photos Files Documents Calendar Notes Maps
+    Sign In Sign Out Log In Register Create Account Forgot Password Help About Privacy Terms
+    Status Active Pending Completed Failed Approved Declined Sent Received Paid Unpaid Free
+    Cards Button Default Hover Loading Modal Window Table Row Slider Switch Toggle On Off
+    Secondary Primary Search Projects Create Workspace Invite Member Upgrade Plan Insights
+    Data Insights Recent Activity WiFi Bluetooth Battery Storage Memory Display Sound Network
     """
 
-    def build_top_bigrams(text, alphabet_check, limit=320):
+    def build_top_bigrams(text, alphabet_check, limit=380):
         counts = Counter()
         total = 0
         for word in text.split():
@@ -368,13 +454,12 @@ def train_language_models():
         }
 
     ar_bigrams = build_top_bigrams(
-        arabic_corpus, lambda c: "\u0600" <= c <= "\u06FF", limit=320
+        arabic_corpus, lambda c: "\u0600" <= c <= "\u06FF", limit=380
     )
     en_bigrams = build_top_bigrams(
         english_corpus, lambda c: "a" <= c <= "z", limit=320
     )
 
-    # Common Arabic OCR token repair dictionary
     ar_repairs = {
         "ا ل": "ال",
         "ل ا": "لا",
@@ -387,46 +472,57 @@ def train_language_models():
         "تا ريخ": "تاريخ",
         "المبلغ الاجمالي": "المبلغ الإجمالي",
         "السالم عليكم": "السلام عليكم",
+        "الارقام": "الأرقام",
+        "الاعدادات": "الإعدادات",
+        "الاتصال": "الاتصال",
+        "تحو يل": "تحويل",
+        "ر صيد": "رصيد",
+        "م شاركة": "مشاركة",
+        "ت حد يد": "تحديد",
     }
     return ar_bigrams, en_bigrams, ar_repairs
 
 
 def main():
-    print("Training Deep VisionStrategyMLP (10 -> 32 -> 16 -> 5)...")
-    vision_all = generate_vision_dataset(n_per_class=700)
+    print("Training Deep VisionStrategyMLP v3 (10 -> 32 -> 16 -> 6)...")
+    vision_all = generate_vision_dataset(n_per_class=750)
     random.shuffle(vision_all)
     split_v = int(len(vision_all) * 0.8)
     v_train, v_val = vision_all[:split_v], vision_all[split_v:]
 
-    vision_mlp = DeepMLP(10, 32, 16, 5)
-    vision_mlp.train(v_train, epochs=38, lr=0.035)
+    vision_mlp = DeepMLP(10, 32, 16, 6)
+    vision_mlp.train(v_train, epochs=42, lr=0.035)
     v_acc = vision_mlp.evaluate(v_val)
-    print(f"  VisionStrategyMLP v2 validation accuracy: {v_acc * 100:.2f}%")
+    print(f"  VisionStrategyMLP v3 validation accuracy: {v_acc * 100:.2f}%")
 
-    print("Training Deep TextQualityMLP (10 -> 24 -> 12 -> 2)...")
-    text_all = generate_text_quality_dataset(n_per_class=1400)
+    print("Training Deep TextQualityMLP v3 (10 -> 24 -> 12 -> 2)...")
+    text_all = generate_text_quality_dataset(n_per_class=1600)
     random.shuffle(text_all)
     split_t = int(len(text_all) * 0.8)
     t_train, t_val = text_all[:split_t], text_all[split_t:]
 
     text_mlp = DeepMLP(10, 24, 12, 2)
-    text_mlp.train(t_train, epochs=35, lr=0.032)
+    text_mlp.train(t_train, epochs=38, lr=0.032)
     t_acc = text_mlp.evaluate(t_val)
-    print(f"  TextQualityMLP v2 validation accuracy: {t_acc * 100:.2f}%")
+    print(f"  TextQualityMLP v3 validation accuracy: {t_acc * 100:.2f}%")
 
     print("Training Arabic & English Bigram Language Models...")
     ar_bigrams, en_bigrams, ar_repairs = train_language_models()
-    print(f"  Exported {len(ar_bigrams)} Arabic bigrams, {len(en_bigrams)} English bigrams, {len(ar_repairs)} repair rules.")
+    print(
+        f"  Exported {len(ar_bigrams)} Arabic bigrams, {len(en_bigrams)} English bigrams, "
+        f"{len(ar_repairs)} repair rules."
+    )
 
     model_bundle = {
-        "model_name": "Nasikh-Offline-AI-v2",
-        "version": 2,
+        "model_name": "Nasikh-Offline-AI-v3",
+        "version": 3,
         "vision_classes": [
             "CLEAN_DOCUMENT",
             "DARK_MODE_SCREENSHOT",
             "LOW_LIGHT_CAMERA",
             "BLURRY_SMALL_TEXT",
             "NOISY_PAPER_PHOTO",
+            "MIXED_UI_SCREENSHOT",
         ],
         "vision_mlp": vision_mlp.to_dict(),
         "text_quality_mlp": text_mlp.to_dict(),
@@ -441,12 +537,12 @@ def main():
 
     out_dir = os.path.join("app", "src", "main", "assets", "ai_model")
     os.makedirs(out_dir, exist_ok=True)
-    out_path = os.path.join(out_dir, "nasikh_offline_ai_v2.json")
+    out_path = os.path.join(out_dir, "nasikh_offline_ai_v3.json")
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(model_bundle, f, ensure_ascii=False, separators=(",", ":"))
 
     size_kb = os.path.getsize(out_path) / 1024.0
-    print(f"Saved trained Nasikh-Offline-AI-v2 to {out_path} ({size_kb:.1f} KB)")
+    print(f"Saved trained Nasikh-Offline-AI-v3 to {out_path} ({size_kb:.1f} KB)")
 
 
 if __name__ == "__main__":

@@ -17,7 +17,8 @@ enum class VisionStrategy(val arabicLabel: String) {
     DARK_MODE_SCREENSHOT("شاشة داكنة (عكس ذكي)"),
     LOW_LIGHT_CAMERA("إضاءة منخفضة (تفتيح ذكي)"),
     BLURRY_SMALL_TEXT("نص دقيق/ضبابي (توضيح فائق)"),
-    NOISY_PAPER_PHOTO("ورقة/ضوضاء (تنقية ذكية)")
+    NOISY_PAPER_PHOTO("ورقة/ضوضاء (تنقية ذكية)"),
+    MIXED_UI_SCREENSHOT("شاشة تطبيق (تحليل مزدوج)")
 }
 
 data class VisionPrediction(
@@ -33,9 +34,9 @@ data class NeuralTextReport(
 )
 
 /**
- * On-Device Deep Neural Network Inference Engine (Nasikh-Offline-AI-v2).
- * Runs 2-hidden-layer VisionStrategyMLP (10->32->16->5), TextQualityMLP (10->24->12->2),
- * and Arabic/English Bigram LM + OCR repair dictionary 100% offline.
+ * On-Device Deep Neural Network Inference Engine (Nasikh-Offline-AI-v3).
+ * Runs 2-hidden-layer VisionStrategyMLP (10->32->16->6), TextQualityMLP (10->24->12->2),
+ * and expanded Arabic/English Bigram LM + OCR repair dictionary 100% offline.
  */
 class OfflineNeuralAiModel(context: Context) {
 
@@ -89,11 +90,11 @@ class OfflineNeuralAiModel(context: Context) {
 
     init {
         val rawJson = context.assets
-            .open("ai_model/nasikh_offline_ai_v2.json")
+            .open("ai_model/nasikh_offline_ai_v3.json")
             .bufferedReader(Charsets.UTF_8)
             .use { it.readText() }
         val root = JSONObject(rawJson)
-        modelName = root.optString("model_name", "Nasikh-Offline-AI-v2")
+        modelName = root.optString("model_name", "Nasikh-Offline-AI-v3")
         visionMlp = parseDeepMlp(root.getJSONObject("vision_mlp"))
         textQualityMlp = parseDeepMlp(root.getJSONObject("text_quality_mlp"))
         arBigrams = parseFloatMap(root.getJSONObject("ar_bigrams"))
@@ -227,6 +228,48 @@ class OfflineNeuralAiModel(context: Context) {
         return VisionPrediction(predicted, probs[classIdx])
     }
 
+    /**
+     * Detects screenshots or photos that contain BOTH bright regions (cards/pages)
+     * AND dark or richly saturated colored regions (buttons/headers/badges),
+     * indicating that a dual-polarity (normal + inverted) OCR pass will rescue missing text.
+     */
+    fun detectMixedPolarity(bitmap: Bitmap): Boolean {
+        val sampleMax = 160
+        val ratio = min(1f, sampleMax.toFloat() / max(bitmap.width, bitmap.height).toFloat())
+        val sw = (bitmap.width * ratio).toInt().coerceAtLeast(16)
+        val sh = (bitmap.height * ratio).toInt().coerceAtLeast(16)
+        val small = Bitmap.createScaledBitmap(bitmap, sw, sh, true)
+
+        val pixels = IntArray(sw * sh)
+        small.getPixels(pixels, 0, sw, 0, 0, sw, sh)
+        if (small !== bitmap && !small.isRecycled) small.recycle()
+
+        var brightCount = 0
+        var darkOrSaturatedCount = 0
+        for (c in pixels) {
+            val r = (c shr 16) and 0xFF
+            val g = (c shr 8) and 0xFF
+            val b = c and 0xFF
+            val lum = (299 * r + 587 * g + 114 * b) / 1000
+            val maxC = max(r, max(g, b))
+            val minC = min(r, min(g, b))
+            val sat = maxC - minC
+
+            if (lum > 190) {
+                brightCount++
+            } else if (lum < 120 || sat > 70) {
+                darkOrSaturatedCount++
+            }
+        }
+
+        val total = max(1, pixels.size).toFloat()
+        return (brightCount / total >= 0.12f) && (darkOrSaturatedCount / total >= 0.08f)
+    }
+
+    /**
+     * Enhances a bitmap according to the neural-predicted strategy.
+     * Avoids Laplacian halo sharpening on crisp UI screenshots so anti-aliased fonts stay clean.
+     */
     fun enhanceBitmapWithStrategy(source: Bitmap, strategy: VisionStrategy): Bitmap {
         val w = source.width
         val h = source.height
@@ -236,7 +279,7 @@ class OfflineNeuralAiModel(context: Context) {
         val gray = IntArray(w * h)
         val hist = IntArray(256)
         val invert = (strategy == VisionStrategy.DARK_MODE_SCREENSHOT)
-        val gamma = if (strategy == VisionStrategy.LOW_LIGHT_CAMERA) 0.65 else 1.0
+        val gamma = if (strategy == VisionStrategy.LOW_LIGHT_CAMERA) 0.68 else 1.0
 
         for (i in pixels.indices) {
             val c = pixels[i]
@@ -269,41 +312,150 @@ class OfflineNeuralAiModel(context: Context) {
         }
 
         val sharpWeight = when (strategy) {
-            VisionStrategy.BLURRY_SMALL_TEXT -> 78
-            VisionStrategy.LOW_LIGHT_CAMERA -> 56
-            VisionStrategy.DARK_MODE_SCREENSHOT -> 48
-            VisionStrategy.NOISY_PAPER_PHOTO -> 36
-            VisionStrategy.CLEAN_DOCUMENT -> 35
+            VisionStrategy.CLEAN_DOCUMENT -> 0
+            VisionStrategy.MIXED_UI_SCREENSHOT -> 0
+            VisionStrategy.DARK_MODE_SCREENSHOT -> 20
+            VisionStrategy.NOISY_PAPER_PHOTO -> 30
+            VisionStrategy.LOW_LIGHT_CAMERA -> 45
+            VisionStrategy.BLURRY_SMALL_TEXT -> 65
         }
 
-        val sharpened = IntArray(w * h)
-        for (y in 0 until h) {
-            val row = y * w
-            for (x in 0 until w) {
-                val idx = row + x
-                if (x == 0 || y == 0 || x == w - 1 || y == h - 1) {
-                    sharpened[idx] = stretched[idx]
-                } else {
-                    val center = stretched[idx]
-                    val lap = 4 * center -
-                        stretched[idx - 1] -
-                        stretched[idx + 1] -
-                        stretched[idx - w] -
-                        stretched[idx + w]
-                    sharpened[idx] = (center + (lap * sharpWeight) / 100).coerceIn(0, 255)
+        val finalGray = if (sharpWeight > 0) {
+            val sharpened = IntArray(w * h)
+            for (y in 0 until h) {
+                val row = y * w
+                for (x in 0 until w) {
+                    val idx = row + x
+                    if (x == 0 || y == 0 || x == w - 1 || y == h - 1) {
+                        sharpened[idx] = stretched[idx]
+                    } else {
+                        val center = stretched[idx]
+                        val lap = 4 * center -
+                            stretched[idx - 1] -
+                            stretched[idx + 1] -
+                            stretched[idx - w] -
+                            stretched[idx + w]
+                        sharpened[idx] = (center + (lap * sharpWeight) / 100).coerceIn(0, 255)
+                    }
                 }
             }
+            sharpened
+        } else {
+            stretched
         }
 
         val outPixels = IntArray(w * h)
-        for (i in sharpened.indices) {
-            val v = sharpened[i]
+        for (i in finalGray.indices) {
+            val v = finalGray[i]
             outPixels[i] = Color.rgb(v, v, v)
         }
 
         return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
             setPixels(outPixels, 0, w, 0, 0, w, h)
         }
+    }
+
+    /**
+     * Produces an inverted-polarity grayscale bitmap with adaptive percentile stretching
+     * so white/light text inside dark navy, blue, purple, teal, or green buttons/headers
+     * becomes crisp black text on a light background for Tesseract.
+     */
+    fun createInvertedPolarityBitmap(source: Bitmap): Bitmap {
+        val w = source.width
+        val h = source.height
+        val pixels = IntArray(w * h)
+        source.getPixels(pixels, 0, w, 0, 0, w, h)
+
+        val gray = IntArray(w * h)
+        val hist = IntArray(256)
+        for (i in pixels.indices) {
+            val c = pixels[i]
+            val r = (c shr 16) and 0xFF
+            val g = (c shr 8) and 0xFF
+            val b = c and 0xFF
+            val y = 255 - ((299 * r + 587 * g + 114 * b) / 1000).coerceIn(0, 255)
+            gray[i] = y
+            hist[y]++
+        }
+
+        val total = w * h
+        val pLow = (percentile(hist, total, 0.02f) * 255f).toInt()
+        val pHigh = (percentile(hist, total, 0.98f) * 255f).toInt()
+        val range = max(1, pHigh - pLow)
+
+        val outPixels = IntArray(w * h)
+        for (i in gray.indices) {
+            val v = (((gray[i] - pLow) * 255) / range).coerceIn(0, 255)
+            outPixels[i] = Color.rgb(v, v, v)
+        }
+
+        return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            setPixels(outPixels, 0, w, 0, 0, w, h)
+        }
+    }
+
+    /**
+     * Scores OCR output readability for an orientation candidate (0°, 90°, 180°, 270°).
+     * Rewards fluent Arabic/English bigrams, clean numeric tokens, high confidence,
+     * and horizontal bounding boxes; penalizes symbol spam and vertical skinny artifacts.
+     */
+    fun scoreTextReadability(blocks: List<OcrTextBlock>): Float {
+        if (blocks.isEmpty()) return 0f
+        var score = 0f
+
+        for (block in blocks) {
+            val text = block.text.trim()
+            if (text.isEmpty()) continue
+            val noSpace = text.filter { !it.isWhitespace() }
+            if (noSpace.isEmpty()) continue
+
+            var alnum = 0
+            var digits = 0
+            var arabic = 0
+            var latin = 0
+            var symbols = 0
+            for (ch in noSpace) {
+                when {
+                    ch in '\u0600'..'\u06FF' -> {
+                        arabic++
+                        alnum++
+                    }
+                    ch in 'a'..'z' || ch in 'A'..'Z' -> {
+                        latin++
+                        alnum++
+                    }
+                    ch.isDigit() || ch in '٠'..'٩' -> {
+                        digits++
+                        alnum++
+                    }
+                    else -> symbols++
+                }
+            }
+
+            if (alnum == 0) continue
+            val confFactor = (block.confidence / 100f).coerceIn(0.05f, 1f)
+            val bigram = computeBigramScore(text)
+            val symbolRatio = symbols.toFloat() / noSpace.length
+
+            var langMultiplier = when {
+                digits > 0 && symbolRatio <= 0.35f -> 1.15f
+                bigram >= 0.50f -> 1.25f + (bigram - 0.50f) * 0.8f
+                arabic >= 2 || latin >= 2 -> 0.85f + bigram * 0.4f
+                else -> 0.55f
+            }
+            if (symbolRatio > 0.45f) {
+                langMultiplier *= 0.35f
+            }
+
+            val boxW = max(1, block.box.width()).toFloat()
+            val boxH = max(1, block.box.height()).toFloat()
+            val aspectMultiplier = if (noSpace.length >= 2 && boxH > boxW * 1.6f) 0.45f else 1.0f
+
+            // Cap per-block char weight so one hallucinated long run can't drown out real words
+            val charWeight = min(noSpace.length, 16).toFloat()
+            score += charWeight * confFactor * langMultiplier * aspectMultiplier
+        }
+        return score
     }
 
     fun filterAndRefineBlocks(
@@ -320,6 +472,26 @@ class OfflineNeuralAiModel(context: Context) {
                 continue
             }
 
+            // Always preserve Google ML Kit neural detections
+            if (block.source == "mlkit") {
+                valid.add(block.copy(text = cleanedLine))
+                continue
+            }
+
+            // Always preserve valid digits, Arabic words, and English words so UI labels aren't dropped
+            val arabicCount = cleanedLine.count { it in '\u0600'..'\u06FF' }
+            val latinCount = cleanedLine.count { it in 'a'..'z' || it in 'A'..'Z' }
+            val hasDigit = cleanedLine.any { it.isDigit() || it in '٠'..'٩' }
+            val strongBypass =
+                (hasDigit && block.confidence >= 30f) ||
+                (arabicCount >= 2 && block.confidence >= 28f) ||
+                (latinCount >= 2 && block.confidence >= 38f)
+
+            if (strongBypass) {
+                valid.add(block.copy(text = cleanedLine))
+                continue
+            }
+
             val features = extractTextFeatures(
                 cleanedLine,
                 block.confidence,
@@ -328,9 +500,7 @@ class OfflineNeuralAiModel(context: Context) {
             )
             val (cls, probs) = textQualityMlp.predict(features)
 
-            val isValid = (cls == 1 && probs[1] >= 0.48f) ||
-                (cleanedLine.length >= 2 && cleanedLine.any { it.isDigit() } && block.confidence >= 40f)
-
+            val isValid = cls == 1 && probs[1] >= 0.45f
             if (isValid) {
                 valid.add(block.copy(text = cleanedLine))
             } else {
@@ -338,7 +508,7 @@ class OfflineNeuralAiModel(context: Context) {
             }
         }
 
-        val combined = valid.joinToString("\n") { it.text }
+        val combined = OfflineOcrEngine.reconstructReadingOrder(valid)
         val enhanced = AiTextEnhancer.enhanceText(combined, numbersOnly = mode.numbersOnly)
 
         return NeuralTextReport(
@@ -392,7 +562,7 @@ class OfflineNeuralAiModel(context: Context) {
         )
     }
 
-    private fun computeBigramScore(text: String): Float {
+    fun computeBigramScore(text: String): Float {
         var hits = 0
         var total = 0
         for (rawWord in text.split(Regex("\\s+"))) {
@@ -419,7 +589,24 @@ class OfflineNeuralAiModel(context: Context) {
         return (0.25f + 0.75f * (hits.toFloat() / total)).coerceIn(0f, 1f)
     }
 
-    private fun repairLineWithLanguageModel(line: String): String {
+    fun computeEnglishBigramScore(text: String): Float {
+        var hits = 0
+        var total = 0
+        for (rawWord in text.split(Regex("\\s+"))) {
+            val en = rawWord.lowercase().filter { it in 'a'..'z' }
+            if (en.length >= 2) {
+                val p = "^$en$"
+                for (i in 0 until p.length - 1) {
+                    total++
+                    if (enBigrams.containsKey(p.substring(i, i + 2))) hits++
+                }
+            }
+        }
+        if (total == 0) return 0f
+        return (hits.toFloat() / total).coerceIn(0f, 1f)
+    }
+
+    fun repairLineWithLanguageModel(line: String): String {
         var fixed = line.trim()
         for ((bad, good) in arRepairs) {
             if (fixed.contains(bad)) {

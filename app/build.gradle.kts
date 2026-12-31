@@ -11,8 +11,8 @@ android {
         applicationId = "com.nasikh.offlineocr"
         minSdk = 24
         targetSdk = 34
-        versionCode = 6
-        versionName = "3.0.1"
+        versionCode = 7
+        versionName = "4.0"
     }
 
     signingConfigs {
@@ -55,7 +55,7 @@ android {
     }
 
     androidResources {
-        noCompress += listOf("traineddata")
+        noCompress += listOf("traineddata", "tflite")
     }
 }
 
@@ -65,6 +65,8 @@ dependencies {
     implementation("com.google.android.material:material:1.12.0")
     implementation("androidx.activity:activity-ktx:1.9.2")
     implementation("androidx.constraintlayout:constraintlayout:2.1.4")
+    implementation("androidx.exifinterface:exifinterface:1.3.7")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("com.github.adaptech-cz.Tesseract4Android:tesseract4android:4.7.0")
+    implementation("com.google.mlkit:text-recognition:16.0.1")
 }

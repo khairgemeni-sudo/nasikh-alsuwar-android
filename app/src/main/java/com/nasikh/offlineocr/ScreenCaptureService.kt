@@ -17,11 +17,13 @@ import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.media.Image
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.text.TextUtils
@@ -43,13 +45,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
 /**
- * Floating offline Google-Lens-style screen scanner.
- * Scans the current screen in RAM (zero files saved), highlights every detected
- * Arabic/English/number text right on the screen, and lets the user tap or drag
- * to select and copy immediately.
+ * Floating offline Google-Lens-style screen scanner in Liquid Glass style.
+ * Keeps ImageReader continuously drained on a background HandlerThread so frames
+ * are never stale or dropped, auto-detects rotated/upside-down screens, and highlights
+ * every Arabic/English/number word capsule directly over the screen (zero files saved).
  */
 class ScreenCaptureService : Service() {
 
@@ -58,9 +61,16 @@ class ScreenCaptureService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    private var captureThread: HandlerThread? = null
+    private var captureHandler: Handler? = null
+
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
+
+    private val captureArmed = AtomicBoolean(false)
+    private var captureTimeoutRunnable: Runnable? = null
+    private var nudgeView: View? = null
 
     private var screenWidth = 1080
     private var screenHeight = 1920
@@ -78,6 +88,8 @@ class ScreenCaptureService : Service() {
         super.onCreate()
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         ocrEngine = OfflineOcrEngine(applicationContext)
+        captureThread = HandlerThread("ScreenCaptureReaderThread").also { it.start() }
+        captureHandler = Handler(captureThread!!.looper)
         updateDisplayMetrics()
     }
 
@@ -112,12 +124,19 @@ class ScreenCaptureService : Service() {
     }
 
     private fun updateDisplayMetrics() {
-        val metrics = DisplayMetrics()
-        @Suppress("DEPRECATION")
-        windowManager.defaultDisplay.getRealMetrics(metrics)
-        screenWidth = metrics.widthPixels
-        screenHeight = metrics.heightPixels
-        screenDensity = metrics.densityDpi
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = windowManager.currentWindowMetrics.bounds
+            screenWidth = bounds.width().coerceAtLeast(1)
+            screenHeight = bounds.height().coerceAtLeast(1)
+            screenDensity = resources.displayMetrics.densityDpi
+        } else {
+            val metrics = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay.getRealMetrics(metrics)
+            screenWidth = metrics.widthPixels.coerceAtLeast(1)
+            screenHeight = metrics.heightPixels.coerceAtLeast(1)
+            screenDensity = metrics.densityDpi
+        }
     }
 
     private fun startForegroundNotification() {
@@ -145,7 +164,7 @@ class ScreenCaptureService : Service() {
         val notification: Notification = NotificationCompat.Builder(this, channelId)
             .setSmallIcon(R.drawable.ic_launcher_app)
             .setContentTitle("ناسخ الصور — عدسة الشاشة نشطة")
-            .setContentText("اضغط الزر العائم لفحص الشاشة وتحديد أي نص باللمس بدون نت")
+            .setContentText("اضغط الزر العائم لفحص الشاشة وتحديد أي كلمة أو رقم باللمس بدون نت")
             .setOngoing(true)
             .addAction(0, "إيقاف العدسة العائمة", stopPendingIntent)
             .build()
@@ -177,8 +196,38 @@ class ScreenCaptureService : Service() {
             screenWidth,
             screenHeight,
             PixelFormat.RGBA_8888,
-            2
+            3
         )
+
+        reader.setOnImageAvailableListener({ r ->
+            val image = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
+            if (!captureArmed.get()) {
+                // Keep buffer continuously drained & fresh while idle
+                image.close()
+                return@setOnImageAvailableListener
+            }
+
+            if (captureArmed.compareAndSet(true, false)) {
+                val bmp = imageToBitmap(image)
+                image.close()
+                mainHandler.post {
+                    cancelCaptureTimeout()
+                    removeNudgeView()
+                    if (bmp != null) {
+                        scanScreenAndShowLens(bmp)
+                    } else {
+                        floatingView?.visibility = View.VISIBLE
+                        Toast.makeText(
+                            this@ScreenCaptureService,
+                            "تعذّر التقاط الشاشة، حاول مرة أخرى",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            } else {
+                image.close()
+            }
+        }, captureHandler)
 
         val display = projection.createVirtualDisplay(
             "NasikhLensScreenOcr",
@@ -194,6 +243,33 @@ class ScreenCaptureService : Service() {
         mediaProjection = projection
         imageReader = reader
         virtualDisplay = display
+    }
+
+    private fun imageToBitmap(image: Image): Bitmap? {
+        return try {
+            val plane = image.planes[0]
+            val buffer = plane.buffer
+            val pixelStride = plane.pixelStride
+            val rowStride = plane.rowStride
+            val imgW = image.width
+            val imgH = image.height
+            val rowPadding = rowStride - pixelStride * imgW
+
+            val fullBitmap = Bitmap.createBitmap(
+                imgW + rowPadding / pixelStride,
+                imgH,
+                Bitmap.Config.ARGB_8888
+            )
+            fullBitmap.copyPixelsFromBuffer(buffer)
+
+            val cropped = Bitmap.createBitmap(fullBitmap, 0, 0, imgW, imgH)
+            if (cropped !== fullBitmap) {
+                fullBitmap.recycle()
+            }
+            cropped
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun overlayWindowType(): Int {
@@ -213,24 +289,24 @@ class ScreenCaptureService : Service() {
             gravity = Gravity.CENTER_VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_RTL
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#0F766E"))
+                setColor(Color.parseColor("#0F172A"))
                 cornerRadius = dp(28).toFloat()
-                setStroke(dp(2), Color.parseColor("#99F6E4"))
+                setStroke(dp(2), Color.parseColor("#38BDF8"))
             }
-            elevation = dp(8).toFloat()
+            elevation = dp(10).toFloat()
             setPadding(dp(12), dp(8), dp(12), dp(8))
         }
 
         val captureLabel = TextView(this).apply {
-            text = "عدسة الشاشة"
+            text = "عدسة الشاشة ✨"
             setTextColor(Color.WHITE)
-            textSize = 14f
+            textSize = 13.5f
             setPadding(dp(6), dp(2), dp(6), dp(2))
         }
 
         val closeLabel = TextView(this).apply {
             text = "✕"
-            setTextColor(Color.parseColor("#CCFBF1"))
+            setTextColor(Color.parseColor("#93C5FD"))
             textSize = 15f
             setPadding(dp(10), dp(2), dp(4), dp(2))
             setOnClickListener { stopSelf() }
@@ -297,45 +373,75 @@ class ScreenCaptureService : Service() {
 
     private fun triggerLensScan() {
         floatingView?.visibility = View.GONE
+        captureArmed.set(false)
+        cancelCaptureTimeout()
+
+        // Wait 100ms so any pre-hide bubble frames drain cleanly
         mainHandler.postDelayed({
-            val bitmap = grabScreenBitmapInMemory()
-            if (bitmap == null) {
-                floatingView?.visibility = View.VISIBLE
-                Toast.makeText(
-                    this,
-                    "تعذّر فحص الشاشة، حاول مرة أخرى",
-                    Toast.LENGTH_SHORT
-                ).show()
-                return@postDelayed
+            captureArmed.set(true)
+            addNudgeView()
+
+            val fallback = Runnable {
+                if (captureArmed.compareAndSet(true, false)) {
+                    removeNudgeView()
+                    val fallbackBmp = grabFallbackFrame()
+                    if (fallbackBmp != null) {
+                        scanScreenAndShowLens(fallbackBmp)
+                    } else {
+                        floatingView?.visibility = View.VISIBLE
+                        Toast.makeText(
+                            this,
+                            "تعذّر فحص الشاشة، حاول مرة أخرى",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
             }
-            scanScreenAndShowLens(bitmap)
-        }, 160)
+            captureTimeoutRunnable = fallback
+            mainHandler.postDelayed(fallback, 420L)
+        }, 100L)
     }
 
-    private fun grabScreenBitmapInMemory(): Bitmap? {
+    /**
+     * Adds a 1x1 nearly-invisible overlay pixel for a split second to prompt SurfaceFlinger
+     * to emit a fresh frame even when the screen content is completely static.
+     */
+    private fun addNudgeView() {
+        removeNudgeView()
+        val v = View(this).apply {
+            setBackgroundColor(Color.argb(1, 0, 0, 0))
+        }
+        val params = WindowManager.LayoutParams(
+            1,
+            1,
+            overlayWindowType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+        }
+        runCatching {
+            windowManager.addView(v, params)
+            nudgeView = v
+        }
+    }
+
+    private fun removeNudgeView() {
+        nudgeView?.let { runCatching { windowManager.removeView(it) } }
+        nudgeView = null
+    }
+
+    private fun cancelCaptureTimeout() {
+        captureTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        captureTimeoutRunnable = null
+    }
+
+    private fun grabFallbackFrame(): Bitmap? {
         val reader = imageReader ?: return null
-        val image = reader.acquireLatestImage() ?: return null
+        val image = runCatching { reader.acquireLatestImage() }.getOrNull() ?: return null
         return try {
-            val plane = image.planes[0]
-            val buffer = plane.buffer
-            val pixelStride = plane.pixelStride
-            val rowStride = plane.rowStride
-            val rowPadding = rowStride - pixelStride * screenWidth
-
-            val fullBitmap = Bitmap.createBitmap(
-                screenWidth + rowPadding / pixelStride,
-                screenHeight,
-                Bitmap.Config.ARGB_8888
-            )
-            fullBitmap.copyPixelsFromBuffer(buffer)
-
-            val cropped = Bitmap.createBitmap(fullBitmap, 0, 0, screenWidth, screenHeight)
-            if (cropped !== fullBitmap) {
-                fullBitmap.recycle()
-            }
-            cropped
-        } catch (_: Exception) {
-            null
+            imageToBitmap(image)
         } finally {
             image.close()
         }
@@ -349,7 +455,9 @@ class ScreenCaptureService : Service() {
                     source = screenshot,
                     rotationDegrees = 0f,
                     enhance = true,
-                    mode = ocrMode
+                    mode = ocrMode,
+                    autoDetectOrientation = true,
+                    keepOriginalCoords = true
                 )
                 removeLoadingOverlay()
                 showLensOverlay(screenshot, result)
@@ -374,19 +482,19 @@ class ScreenCaptureService : Service() {
             gravity = Gravity.CENTER_VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_RTL
             background = GradientDrawable().apply {
-                setColor(Color.WHITE)
-                cornerRadius = dp(18).toFloat()
-                setStroke(dp(2), Color.parseColor("#0F766E"))
+                setColor(Color.parseColor("#0F172A"))
+                cornerRadius = dp(20).toFloat()
+                setStroke(dp(2), Color.parseColor("#38BDF8"))
             }
-            elevation = dp(10).toFloat()
+            elevation = dp(12).toFloat()
             setPadding(dp(20), dp(16), dp(20), dp(16))
         }
 
         val spinner = ProgressBar(this)
         val label = TextView(this).apply {
-            text = "جاري فحص الشاشة وتحديد أماكن النصوص..."
-            setTextColor(Color.parseColor("#13221F"))
-            textSize = 15f
+            text = "جاري فحص الشاشة وتمييز النصوص والأرقام..."
+            setTextColor(Color.WHITE)
+            textSize = 14.5f
             setPadding(dp(12), 0, dp(12), 0)
         }
         box.addView(spinner)
@@ -430,19 +538,23 @@ class ScreenCaptureService : Service() {
             )
         )
 
-        // Top instruction pill
+        // Top Liquid Glass instruction pill
         val topBanner = TextView(this).apply {
-            text = if (ocrResult.blocks.isNotEmpty()) {
-                "تمييز ${ocrResult.blocks.size} نص (${ocrResult.aiVisionLabel}) — اضغط لتحديد النص"
-            } else {
-                "لم يتم العثور على نصوص واضحة على الشاشة"
+            text = when {
+                ocrResult.blocks.isEmpty() ->
+                    "لم يتم العثور على نصوص واضحة على الشاشة"
+                ocrResult.detectedRotationDegrees != 0 ->
+                    "تم قراءة نص مقلوب (${ocrResult.detectedRotationDegrees}°) ✨ • ${ocrResult.blocks.size} كلمة"
+                else ->
+                    "تمييز ${ocrResult.blocks.size} كلمة/رقم • المس كلمة أو اضغط مرتين لسطر كامل"
             }
             setTextColor(Color.WHITE)
-            textSize = 13.5f
+            textSize = 13f
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
-                setColor(Color.argb(220, 15, 35, 30))
+                setColor(Color.argb(232, 15, 23, 42))
                 cornerRadius = dp(20).toFloat()
+                setStroke(dp(1), Color.parseColor("#38BDF8"))
             }
             setPadding(dp(16), dp(9), dp(16), dp(9))
         }
@@ -457,22 +569,22 @@ class ScreenCaptureService : Service() {
         }
         root.addView(topBanner, topParams)
 
-        // Bottom Google-Lens-style action panel
+        // Bottom Liquid Glass midnight-navy Google-Lens-style action panel
         val bottomPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply {
-                setColor(Color.argb(242, 255, 255, 255))
-                cornerRadius = dp(20).toFloat()
-                setStroke(dp(1), Color.parseColor("#C2D0CB"))
+                setColor(Color.argb(242, 15, 23, 42))
+                cornerRadius = dp(22).toFloat()
+                setStroke(dp(1), Color.parseColor("#5538BDF8"))
             }
-            elevation = dp(12).toFloat()
+            elevation = dp(14).toFloat()
             setPadding(dp(14), dp(12), dp(14), dp(12))
         }
 
         val previewText = TextView(this).apply {
-            text = "اضغط على أي نص مظلّل على الشاشة لتحديده ونسخه"
-            setTextColor(Color.parseColor("#526661"))
-            textSize = 14f
+            text = "اضغط على أي كلمة أو رقم، أو اسحب لتحديد عدة كلمات"
+            setTextColor(Color.parseColor("#CBD5E1"))
+            textSize = 13.5f
             maxLines = 3
             ellipsize = TextUtils.TruncateAt.END
             textDirection = View.TEXT_DIRECTION_ANY_RTL
@@ -486,7 +598,7 @@ class ScreenCaptureService : Service() {
         }
 
         lateinit var btnSelectAll: Button
-        val btnCopySelected = makeOverlayButton("نسخ المحسّن ✨", "#0F766E").apply {
+        val btnCopySelected = makeOverlayButton("نسخ المحسّن ✨", "#2563EB").apply {
             isEnabled = false
             alpha = 0.45f
             setOnClickListener {
@@ -500,7 +612,7 @@ class ScreenCaptureService : Service() {
             }
         }
 
-        btnSelectAll = makeOverlayButton("تحديد الكل", "#115E59").apply {
+        btnSelectAll = makeOverlayButton("تحديد الكل", "#0EA5E9").apply {
             isEnabled = ocrResult.blocks.isNotEmpty()
             alpha = if (ocrResult.blocks.isNotEmpty()) 1f else 0.45f
             setOnClickListener {
@@ -512,7 +624,7 @@ class ScreenCaptureService : Service() {
             }
         }
 
-        val btnCopyNumbers = makeOverlayButton("الأرقام", "#0D9488").apply {
+        val btnCopyNumbers = makeOverlayButton("الأرقام", "#6366F1").apply {
             val allNums = OfflineOcrEngine.extractNumbers(ocrResult.text)
             isEnabled = allNums.isNotEmpty()
             alpha = if (allNums.isNotEmpty()) 1f else 0.45f
@@ -533,7 +645,7 @@ class ScreenCaptureService : Service() {
             }
         }
 
-        val btnClose = makeOverlayButton("إغلاق", "#526661").apply {
+        val btnClose = makeOverlayButton("إغلاق", "#475569").apply {
             setOnClickListener {
                 removeLensOverlay(recycleScreenshot = true)
                 floatingView?.visibility = View.VISIBLE
@@ -553,12 +665,12 @@ class ScreenCaptureService : Service() {
             btnSelectAll.text = if (lensView.isAllSelected()) "إلغاء التحديد" else "تحديد الكل"
 
             if (hasSel) {
-                val combined = selectedBlocks.joinToString(" • ") { it.text }
+                val combined = OfflineOcrEngine.reconstructReadingOrder(selectedBlocks).replace("\n", " • ")
                 previewText.text = combined
-                previewText.setTextColor(Color.parseColor("#13221F"))
+                previewText.setTextColor(Color.WHITE)
             } else {
-                previewText.text = "اضغط على أي نص مظلّل على الشاشة لتحديده ونسخه"
-                previewText.setTextColor(Color.parseColor("#526661"))
+                previewText.text = "اضغط على أي كلمة أو رقم، أو اسحب لتحديد عدة كلمات"
+                previewText.setTextColor(Color.parseColor("#CBD5E1"))
             }
         }
 
@@ -592,7 +704,7 @@ class ScreenCaptureService : Service() {
             isAllCaps = false
             background = GradientDrawable().apply {
                 setColor(Color.parseColor(hexColor))
-                cornerRadius = dp(10).toFloat()
+                cornerRadius = dp(12).toFloat()
             }
             val lp = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -632,6 +744,9 @@ class ScreenCaptureService : Service() {
     }
 
     private fun releaseProjection() {
+        captureArmed.set(false)
+        cancelCaptureTimeout()
+        removeNudgeView()
         virtualDisplay?.release()
         virtualDisplay = null
         imageReader?.close()
@@ -650,6 +765,9 @@ class ScreenCaptureService : Service() {
         removeLoadingOverlay()
         removeLensOverlay(recycleScreenshot = true)
         releaseProjection()
+        captureThread?.quitSafely()
+        captureThread = null
+        captureHandler = null
     }
 
     companion object {

@@ -23,7 +23,9 @@ import android.view.TextureView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.exifinterface.media.ExifInterface
 import com.nasikh.offlineocr.databinding.ActivityDirectCameraBinding
+import java.io.ByteArrayInputStream
 
 /**
  * Direct Camera2 capture that decodes the captured frame directly into RAM
@@ -148,7 +150,7 @@ class DirectCameraActivity : AppCompatActivity() {
                         buffer.get(bytes)
                         val rawBitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
                         if (rawBitmap != null) {
-                            val upright = rotateBitmapIfNeeded(rawBitmap, sensorOrientation)
+                            val upright = applyCameraOrientation(rawBitmap, bytes, sensorOrientation)
                             InMemoryImageStore.put(upright)
                             runOnUiThread {
                                 setResult(RESULT_OK)
@@ -292,6 +294,10 @@ class DirectCameraActivity : AppCompatActivity() {
                         CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
                     )
                     set(
+                        CaptureRequest.JPEG_ORIENTATION,
+                        sensorOrientation
+                    )
+                    set(
                         CaptureRequest.FLASH_MODE,
                         if (flashEnabled) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF
                     )
@@ -304,9 +310,50 @@ class DirectCameraActivity : AppCompatActivity() {
         }
     }
 
-    private fun rotateBitmapIfNeeded(bitmap: Bitmap, degrees: Int): Bitmap {
-        if (degrees == 0) return bitmap
-        val matrix = Matrix().apply { postRotate(degrees.toFloat()) }
+    private fun applyCameraOrientation(bitmap: Bitmap, jpegBytes: ByteArray, fallbackDegrees: Int): Bitmap {
+        val exifOrientation = runCatching {
+            ExifInterface(ByteArrayInputStream(jpegBytes)).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_UNDEFINED
+            )
+        }.getOrDefault(ExifInterface.ORIENTATION_UNDEFINED)
+
+        val matrix = Matrix()
+        var needsTransform = false
+        when (exifOrientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> {
+                matrix.postRotate(90f)
+                needsTransform = true
+            }
+            ExifInterface.ORIENTATION_ROTATE_180 -> {
+                matrix.postRotate(180f)
+                needsTransform = true
+            }
+            ExifInterface.ORIENTATION_ROTATE_270 -> {
+                matrix.postRotate(270f)
+                needsTransform = true
+            }
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> {
+                matrix.postScale(-1f, 1f)
+                needsTransform = true
+            }
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> {
+                matrix.postScale(1f, -1f)
+                needsTransform = true
+            }
+            ExifInterface.ORIENTATION_NORMAL -> {
+                // Already oriented properly according to JPEG EXIF
+            }
+            else -> {
+                // Only apply sensorOrientation fallback if raw bitmap is still landscape
+                if (fallbackDegrees != 0 && bitmap.width > bitmap.height) {
+                    matrix.postRotate(fallbackDegrees.toFloat())
+                    needsTransform = true
+                }
+            }
+        }
+
+        if (!needsTransform) return bitmap
         val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
         if (rotated !== bitmap && !bitmap.isRecycled) {
             bitmap.recycle()
