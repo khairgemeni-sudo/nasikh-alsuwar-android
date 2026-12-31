@@ -11,13 +11,29 @@ android {
         applicationId = "com.nasikh.offlineocr"
         minSdk = 24
         targetSdk = 34
-        versionCode = 5
-        versionName = "3.0"
+        versionCode = 6
+        versionName = "3.0.1"
+    }
+
+    signingConfigs {
+        create("release") {
+            val ksFile = file("/home/antigravity/nasikh-release.keystore")
+            if (ksFile.exists()) {
+                storeFile = ksFile
+                storePassword = System.getenv("NASIKH_KS_PASS") ?: "nasikh2026"
+                keyAlias = "nasikh"
+                keyPassword = System.getenv("NASIKH_KS_PASS") ?: "nasikh2026"
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+            val ksFile = file("/home/antigravity/nasikh-release.keystore")
+            if (ksFile.exists()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
